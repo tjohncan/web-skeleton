@@ -3871,7 +3871,8 @@
                         (log-warn "port ~d's claim is held, and nothing ~
                                    listens where this server binds, ~a: ~
                                    starting without the claim, and taking ~
-                                   it once it is free. `ss -xap | grep ~
+                                   it once it is free. Run as root or as ~
+                                   the holder's user, `ss -xap | grep ~
                                    web-skeleton/port/~d` names its holder"
                                   port (format-peer-addr host port) port)))
                   ;; Before the workers, which read it at every accept.

@@ -4143,8 +4143,10 @@
              (list (not (null (search "[WARN]" logged)))
                    (not (null (search "nothing listens where this server binds"
                                       logged)))
-                   (not (null (search "ss -xap" logged))))
-             '(t t t))
+                   (not (null (search "ss -xap" logged)))
+                   (not (null (search "Run as root or as the holder's user"
+                                      logged))))
+             '(t t t t))
       ;; With an earlier server's connection still on the port.
       (unwind-protect
            (let ((port (%leave-time-wait-on #(127 0 0 1))))

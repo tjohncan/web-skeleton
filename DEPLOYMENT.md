@@ -247,11 +247,16 @@ the second meets the first one's listener and is refused.
 under the name `web-skeleton/port/8081`. It is not a file, so there is
 nothing to clean up and nothing a crash leaves behind: the kernel frees
 the name when the process ends, however it ends. `/proc/net/unix` lists
-it as `@web-skeleton/port/8081`, and this names the process holding it:
+it as `@web-skeleton/port/8081`, and this names the process holding it,
+when run as root or as that process's user:
 
 ```
 ss -xap | grep web-skeleton/port
 ```
+
+Run as any other user, it lists the name with no process beside it: `ss`
+finds a socket's process by reading each process's open descriptors,
+which only root and the process's own user can read.
 
 **Replacing a process with no gap.** Start the new process with
 `:share-port t` while the old one serves, then stop the old one. The new
