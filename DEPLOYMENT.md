@@ -2676,11 +2676,13 @@ and nothing said about what it was waiting for.
 
 Every read `test-http-request` performs goes through a deadline
 (`*test-read-timeout*`, 10 seconds, rebindable with a plain `let` since it
-is read on the calling thread). A test that times out raises immediately,
-naming the deadline, the byte count, and the first 200 bytes that did
-arrive. For a request the server is meant to refuse, `:if-incomplete nil`
-has `test-http-request` answer `(values nil nil nil)` where no complete
-response arrives, rather than raise.
+is read on the calling thread). If the response's status line and headers
+have not arrived whole by then, or by the time the connection ends,
+`test-http-request` raises, naming what happened, the byte count, and the
+first 200 bytes that did arrive. For a request the server is meant to
+refuse, `:if-incomplete nil` has it answer `(values nil nil nil)` there
+instead. A response whose head arrives whole is answered as it came, even
+when its body is cut short.
 
 For reads of your own — anything that talks to a handler over a raw
 socket — `read-until-bounded` is exported:

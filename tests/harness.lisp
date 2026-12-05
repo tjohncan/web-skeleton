@@ -366,10 +366,14 @@
    (with optional query string). HEADERS is an alist of (name . value);
    Host and Connection: close are filled in automatically unless the
    caller provides them. BODY is a string, byte vector, or NIL; the
-   Content-Length header is appended when BODY is non-nil. IF-INCOMPLETE
-   is PARSE-TEST-RESPONSE's: NIL answers (values NIL NIL NIL) where no
-   complete response arrives, a refusal that answers nothing say, rather
-   than signalling."
+   Content-Length header is appended when BODY is non-nil.
+
+   The response is read to the end of the stream, within
+   *TEST-READ-TIMEOUT*. Where its status line and headers do not arrive
+   whole, this signals. IF-INCOMPLETE NIL, for a request the server is
+   meant to refuse, answers (values NIL NIL NIL) there instead. A head
+   that arrives whole is answered as it came, even when its body is cut
+   short."
   (unless *test-port*
     (error "test-http-request: must be called inside WITH-TEST-SERVER"))
   (let ((socket (connect-to-test-server)))
@@ -406,24 +410,26 @@
       (ignore-errors (sb-bsd-sockets:socket-close socket)))))
 
 (defun parse-test-response (stream &key head-only (if-incomplete :error))
-  "Drain a complete HTTP response from STREAM and return
+  "Read an HTTP response from STREAM, to the end of the stream or, with
+   HEAD-ONLY, through its header block, and return
    (values STATUS HEADERS BODY-STRING). BODY-STRING is NIL when empty.
 
-   Reads to the end of the stream, bounded by *TEST-READ-TIMEOUT*.
-   End-of-stream is the right framing here because TEST-HTTP-REQUEST sends
-   Connection: close unless the caller overrides it. A caller who does
-   override it wants HEAD-ONLY, or READ-UNTIL-BOUNDED with an :UNTIL
-   predicate of its own, because a kept-alive response never reaches EOF
-   and this will spend the whole deadline discovering that.
+   Reading is bounded by *TEST-READ-TIMEOUT*. End-of-stream is the right
+   framing here because TEST-HTTP-REQUEST sends Connection: close unless
+   the caller overrides it. A caller who does override it wants HEAD-ONLY,
+   or READ-UNTIL-BOUNDED with an :UNTIL predicate of its own, because a
+   kept-alive response never reaches EOF and this will spend the whole
+   deadline discovering that.
 
    HEAD-ONLY true stops reading at the blank line that ends the header
    block, for a response on a connection that stays open: BODY-STRING is
    NIL, and the body is left on the stream.
 
    IF-INCOMPLETE says what happens when the stream ends, fails or runs out
-   of time before a complete header block: :ERROR, the default, signals,
-   and NIL answers (values NIL NIL NIL), for a test that expects a request
-   to be refused or cut short and checks for that."
+   of time before a complete header block. :ERROR, the default, signals.
+   NIL answers (values NIL NIL NIL), for a test that expects a request to
+   be refused or cut short and checks for that. A complete header block is
+   answered as it came, even when the body after it is cut short."
   (multiple-value-bind (buf reason)
       (read-until-bounded
        stream

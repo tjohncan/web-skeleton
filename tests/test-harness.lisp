@@ -11009,7 +11009,8 @@
   "PARSE-TEST-RESPONSE's HEAD-ONLY stops at the end of the header block, at
    once on a connection that stays open, and leaves the body on the stream.
    Its IF-INCOMPLETE NIL answers NILs where a response is cut short before a
-   complete header block, which by default signals."
+   complete header block, which by default signals. A complete header block
+   is answered as it came, even when the body after it is cut short."
   (format t "~%Harness: PARSE-TEST-RESPONSE's HEAD-ONLY and IF-INCOMPLETE~%")
   (let ((crlf (coerce '(#\Return #\Linefeed) 'string)))
     (flet ((pair-with (text &key close)
@@ -11063,6 +11064,17 @@
                     (attempt (multiple-value-list
                               (%parse-response in :if-incomplete nil)))
                     '(nil nil nil))
+          (ignore-errors (sb-bsd-sockets:socket-close server))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aContent-Length: 100~a~aabc"
+                             crlf crlf crlf)
+                     :close t)
+        (declare (ignore client))
+        (unwind-protect
+             (check "parse-test-response :if-incomplete nil: a whole head with its body cut short is answered as it came"
+                    (attempt (multiple-value-list
+                              (%parse-response in :if-incomplete nil)))
+                    '(200 (("content-length" . "100")) "abc"))
           (ignore-errors (sb-bsd-sockets:socket-close server))))
       (multiple-value-bind (in client server)
           (pair-with (format nil "HTTP/1.1 200 OK~aX-A" crlf) :close t)
