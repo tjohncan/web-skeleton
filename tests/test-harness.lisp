@@ -5771,12 +5771,9 @@
                                         (http-request-path req)
                                         (length (http-request-body req))))))
              ;; Under the cap twice, over it summed.
-             (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                          :type :stream :protocol :tcp)))
+             (let ((socket (connect-to-test-server)))
                (unwind-protect
                     (progn
-                      (sb-bsd-sockets:socket-connect socket #(127 0 0 1)
-                                                     *test-port*)
                       (let* ((stream (sb-bsd-sockets:socket-make-stream
                                       socket :input t :output t
                                       :element-type '(unsigned-byte 8)))
@@ -5819,12 +5816,9 @@
                  (ignore-errors (sb-bsd-sockets:socket-close socket))))
              ;; And one that really is too big, so the 413 is known to
              ;; reach a client and not merely to be raised.
-             (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                          :type :stream :protocol :tcp)))
+             (let ((socket (connect-to-test-server)))
                (unwind-protect
                     (progn
-                      (sb-bsd-sockets:socket-connect socket #(127 0 0 1)
-                                                     *test-port*)
                       (let* ((stream (sb-bsd-sockets:socket-make-stream
                                       socket :input t :output t
                                       :element-type '(unsigned-byte 8)))
