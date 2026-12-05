@@ -413,11 +413,9 @@
    drain the response, return it as a UTF-8 string. Used for tests
    that need HTTP/1.0, pipelining, or otherwise non-default wire
    shapes that TEST-HTTP-REQUEST doesn't support."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp)))
+  (let ((socket (connect-to-test-server)))
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
            (let ((stream (sb-bsd-sockets:socket-make-stream
                           socket :input t :output t
                           :element-type '(unsigned-byte 8))))
@@ -617,11 +615,9 @@
    Expect: 100-continue gate, where a concatenated headers+body
    would short-circuit via the already-have-full-body branch and
    bypass the gate entirely."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp)))
+  (let ((socket (connect-to-test-server)))
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
            (let ((stream (sb-bsd-sockets:socket-make-stream
                           socket :input t :output t
                           :element-type '(unsigned-byte 8))))
@@ -691,11 +687,9 @@
                     (declare (ignore req))
                     (setf reached-handler t)
                     (make-text-response 200 "should not reach")))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -735,11 +729,9 @@
                     (declare (ignore req))
                     (setf reached-handler t)
                     (make-text-response 200 "should not reach")))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -775,11 +767,9 @@
       (:handler (lambda (req)
                   (declare (ignore req))
                   (make-text-response 200 "should not reach")))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -828,11 +818,9 @@
                   (let ((resp (make-text-response 200 "bye")))
                     (set-response-header resp "connection" "close")
                     resp)))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -910,11 +898,9 @@
                           resp))))
              (t (make-error-response 404)))))
       (setf upstream-port *test-port*)
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -5137,11 +5123,9 @@
       (:handler (lambda (req)
                   (make-text-response
                    200 (format nil "path=~a" (http-request-path req)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5611,11 +5595,9 @@
                                     (http-request-body req)
                                     :external-format :utf-8)
                                    "-")))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5699,11 +5681,9 @@
                                (if (http-request-body req)
                                    (length (http-request-body req))
                                    -1)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5882,11 +5862,9 @@
       (:handler (lambda (req)
                   (make-text-response
                    200 (format nil "served=~a" (http-request-path req)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5953,11 +5931,9 @@
                                (sb-ext:octets-to-string
                                 (http-request-body req)
                                 :external-format :ascii)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let ((stream (sb-bsd-sockets:socket-make-stream
                             socket :input t :output t
                             :element-type '(unsigned-byte 8))))
@@ -6042,12 +6018,10 @@
   (let ((crlf (coerce '(#\Return #\Linefeed) 'string)))
     (dotimes (i attempts)
       (declare (ignorable i))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp))
+      (let ((socket (connect-to-test-server))
             (kept nil))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let ((stream (sb-bsd-sockets:socket-make-stream
                               socket :input t :output t
                               :element-type '(unsigned-byte 8))))
@@ -6079,12 +6053,10 @@
    block to parse, and it signals. That silence is a regression worth
    reporting as a failed check rather than a backtrace that takes the
    rest of the suite down with it, so this returns NILs instead."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp))
+  (let ((socket (connect-to-test-server))
         (crlf (coerce '(#\Return #\Linefeed) 'string)))
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
            (let ((stream (sb-bsd-sockets:socket-make-stream
                           socket :input t :output t
                           :element-type '(unsigned-byte 8)))
