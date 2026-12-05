@@ -11084,12 +11084,6 @@
 ;;; provoke count nowhere else.
 ;;; ---------------------------------------------------------------------------
 
-(defun %escape-on-purpose (text)
-  "Signal TEXT as an error. A test calls it where the frame of its own that
-   called it must stay on the stack: a call to ERROR in tail position can
-   take the caller's frame."
-  (error text))
-
 (defun %call-test-aside (name thunk)
   "Run THUNK through CALL-TEST as the test NAME, with counters of its own.
    Answers (values ESCAPED FAILED PASSED LISTED OUTPUT): what CALL-TEST
@@ -11107,14 +11101,15 @@
 
 (defun test-runner-an-escape-is-its-tests-failure ()
   "A condition a test lets escape is that test's failure, printed with the
-   test's own frames, and the run goes on. An interactive interrupt goes
-   past, so Ctrl-C still stops a run."
+   test's own frames, and the run goes on. It reaches the suite's counts
+   and output from inside a binding the test made of them. An interactive
+   interrupt goes past, so Ctrl-C still stops a run."
   (format t "~%Runner: a condition a test lets escape is that test's failure~%")
   (multiple-value-bind (escaped failed passed listed output)
       (%call-test-aside 'a-test-that-escapes
                         (lambda ()
                           (check "a check before the escape" t t)
-                          (%escape-on-purpose "an escape on purpose")
+                          (error "an escape on purpose")
                           (check "a check after the escape" t t)))
     (check "runner: an error a test lets escape is one failure, after the checks before it"
            (list escaped failed passed)
@@ -11141,9 +11136,31 @@
   (multiple-value-bind (escaped failed passed listed)
       (%call-test-aside 'a-test-that-passes
                         (lambda () (check "a check that holds" t t)))
-    (check "runner: a test that ends of itself is left as it is"
+    (check "runner: a test that returns normally is left alone"
            (list escaped failed passed listed)
            '(nil 0 1 nil)))
+  (multiple-value-bind (escaped failed passed listed)
+      (%call-test-aside 'a-test-that-keeps-counts-of-its-own
+                        (lambda ()
+                          (let ((*tests-passed* 0)
+                                (*tests-failed* 0)
+                                (*failed-names* nil))
+                            (error "an escape inside the test's own counts"))))
+    (declare (ignore passed))
+    (check "runner: counted and listed for the suite, though the test bound the counts"
+           (list escaped failed (length listed))
+           '(t 1 1)))
+  (multiple-value-bind (escaped failed passed listed output)
+      (%call-test-aside 'a-test-that-captures-its-output
+                        (lambda ()
+                          (with-output-to-string (*standard-output*)
+                            (error "an escape inside the test's capture"))))
+    (declare (ignore passed listed))
+    (check "runner: printed to the suite's output, though the test captured its own"
+           (list escaped failed
+                 (not (null (search "FAIL  a-test-that-captures-its-output: escaped"
+                                    output))))
+           '(t 1 t)))
   (check "runner: an interactive interrupt goes past, so Ctrl-C still stops a run"
          (handler-case
              (progn
@@ -11156,9 +11173,15 @@
 
 (defun test-runner-stops-a-server-a-test-left-running ()
   "A server a test left running when it let a condition escape is stopped
-   before the next test begins, so that test does not begin beside it.
-   Only this test's own workers are looked at: a worker another test left
-   inside a slow handler on purpose may still be finishing."
+   before the next test begins, so that test does not begin beside it: its
+   workers, and its run, whose thread runs the shutdown hooks on its way
+   out. Only this test's own workers are looked at: a worker another test
+   left inside a slow handler on purpose may still be finishing.
+
+   The run's thread is held in :ON-LISTEN for half a second, so it first
+   looks for the stop well after the workers have stopped: a stop that
+   does not wait for the run, or that clears *SHUTDOWN* once the workers
+   have stopped, returns with the run still going."
   (format t "~%Runner: a server an escaping test left running is stopped~%")
   (let ((saved-hooks web-skeleton::*shutdown-hooks*)
         (saved-drain *drain-timeout*)
@@ -11166,6 +11189,7 @@
         (up (sb-thread:make-semaphore :name "left-server-up"))
         (server nil)
         (ours nil)
+        (hooks-ran nil)
         (seen nil))
     (setf web-skeleton::*shutdown-hooks* nil
           *drain-timeout* 1
@@ -11177,6 +11201,7 @@
               (lambda ()
                 (let ((before (remove-if-not #'%worker-thread-p
                                              (sb-thread:list-all-threads))))
+                  (register-cleanup (lambda () (setf hooks-ran t)))
                   (setf server
                         (sb-thread:make-thread
                          (lambda ()
@@ -11184,7 +11209,8 @@
                             :host #(127 0 0 1) :port 0 :workers 2
                             :on-listen (lambda (p)
                                          (declare (ignore p))
-                                         (sb-thread:signal-semaphore up))
+                                         (sb-thread:signal-semaphore up)
+                                         (sleep 0.5))
                             :handler (lambda (req)
                                        (declare (ignore req))
                                        (make-text-response 200 "left"))))
@@ -11194,27 +11220,30 @@
                               (remove-if-not #'%worker-thread-p
                                              (sb-thread:list-all-threads))
                               before))
-                  (%escape-on-purpose "an escape with a server running")
-                  nil)))
+                  (error "an escape with a server running"))))
            (declare (ignore passed listed))
            (setf seen (list escaped failed (length ours)
-                            (not (null (search "server workers the test left running"
+                            (not (null (search "what the test left running"
                                                output)))
-                            (notany #'sb-thread:thread-alive-p ours))))
-      (when server
-        (ignore-errors (sb-thread:join-thread server :default nil :timeout 5))
-        (when (sb-thread:thread-alive-p server)
-          (setf web-skeleton::*shutdown* t)
-          (ignore-errors (sb-thread:join-thread server :default nil :timeout 10))
-          (setf web-skeleton::*shutdown* nil)))
+                            (notany #'sb-thread:thread-alive-p ours)
+                            ;; Read as CALL-TEST returns: the run ran its
+                            ;; hooks just before it gave SIGTERM back.
+                            hooks-ran
+                            (progn
+                              (sb-thread:join-thread server :default nil
+                                                            :timeout 2)
+                              (not (sb-thread:thread-alive-p server))))))
+      (when (and server (sb-thread:thread-alive-p server))
+        (setf web-skeleton::*shutdown* t)
+        (ignore-errors (sb-thread:join-thread server :default nil :timeout 10)))
       (setf web-skeleton::*shutdown-hooks* saved-hooks
             *drain-timeout* saved-drain
             *worker-wake-interval* saved-poll))
-    ;; Once the server's thread has ended, so that its last log line is not
-    ;; written to the same stream while this prints.
+    ;; Checked here, after the server's thread has ended, so that its last
+    ;; log line is not written to the same stream while this prints.
     (check "runner: a server an escaping test left running is stopped before the next test"
            seen
-           '(t 1 2 t t))))
+           '(t 1 2 t t t t))))
 
 (defun test-harness ()
   (setf *tests-passed* 0

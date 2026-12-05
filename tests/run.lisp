@@ -51,11 +51,9 @@
 ;;; screen. CHECK-ERROR asserts that a form signals, and notes the
 ;;; condition type when it is not an HTTP-PARSE-ERROR.
 ;;;
-;;; A condition that escapes a test is that test's failure. Each suite runs
-;;; its tests through RUN-TESTS, and CALL-TEST prints the escape with the
-;;; test's own frames, counts it, lists it with the suite's failures, and
-;;; goes on to the next test. The test's later checks do not run, so a
-;;; check whose subject can raise belongs in ATTEMPT.
+;;; A condition that escapes a test ends it, as one failure, and the run
+;;; goes on to the next test: see CALL-TEST. The test's later checks go
+;;; unrun, so a check whose subject can raise belongs in ATTEMPT.
 ;;;
 ;;; Test names are printed verbatim and are the only thing a reader of a
 ;;; failing CI log gets, so name the behaviour and not the function:
@@ -254,11 +252,11 @@
   "Evaluate BODY, answering its value, or the error text if it raised.
 
    For a CHECK whose subject can raise — a reader, a writer, anything over a
-   transport. An uncaught raise ends its test: CALL-TEST counts the test as
-   one failure, and every later check in it goes unrun, so a revert reads
-   as one failure where it should read as the checks it breaks. A raise
-   that becomes a failed CHECK carrying the condition text costs nothing,
-   and the test's later checks still run."
+   transport. An uncaught raise ends its test as one failure, with every
+   later check in it unrun, so a revert reads as one failure where it
+   should read as the checks it breaks. A raise that becomes a failed CHECK
+   carrying the condition text costs nothing, and the test's later checks
+   still run."
   `(handler-case (progn ,@body)
      (error (e) (princ-to-string e))))
 
@@ -271,11 +269,10 @@
 ;;; does not catch one, and neither does a HANDLER-CASE on ERROR anywhere in
 ;;; the framework that is meant to. A test asserting that the framework
 ;;; contains one has to survive the framework not doing so. On the test's
-;;; own thread, CALL-TEST catches one that escapes and counts the test as
-;;; failed, though its later checks go unrun. On a worker thread nothing
-;;; does: SBCL quits on a condition nothing handles when the debugger is
-;;; disabled, and the run ends with no totals line, unless the test runs
-;;; under CALL-WITH-ESCAPES-ENDING-THE-THREAD.
+;;; own thread, one that escapes is the test's failure (CALL-TEST). On any
+;;; other thread nothing catches it: SBCL quits on a condition nothing
+;;; handles when the debugger is disabled, and the run ends with no totals
+;;; line, unless the test runs under CALL-WITH-ESCAPES-ENDING-THE-THREAD.
 ;;; ---------------------------------------------------------------------------
 
 (defun %exhaust-the-stack (n)
@@ -338,12 +335,19 @@
 ;;; instead, it would end the process under --non-interactive: no failure
 ;;; list, no totals line, and every check after it unrun.
 ;;;
+;;; The escape is printed from the handler, while the frames are still on
+;;; the stack, along with anything in them that was allocated there. It
+;;; goes to the *STANDARD-OUTPUT* CALL-TEST was called under, and it is
+;;; counted and listed once the test has unwound, so that a binding the
+;;; test made of *STANDARD-OUTPUT* or of the counts cannot keep it from the
+;;; suite.
+;;;
 ;;; An interactive interrupt goes past, so Ctrl-C still stops a run.
 ;;;
 ;;; Unwinding out of the test runs its UNWIND-PROTECT cleanups, which stop
-;;; the servers it started. One it left running all the same is stopped
-;;; before the next test begins, rather than meeting that test on its port.
-;;; A failure a leftover causes later is counted like any other, and is
+;;; the servers it started. One it left running all the same is stopped,
+;;; and waited for, so that the next test does not begin beside it. A
+;;; failure a leftover causes later is counted like any other, and is
 ;;; listed after the escape that explains it.
 ;;; ---------------------------------------------------------------------------
 
@@ -391,8 +395,9 @@
                        0)))
         (subseq backtrace from (min to (+ from *escape-frames*)))))))
 
-(defun %record-escape (name condition frames)
-  "Print, count and list CONDITION's escape from the test NAME, with FRAMES."
+(defun %print-escape (stream name condition frames)
+  "Print CONDITION's escape from the test NAME to STREAM, with FRAMES, and
+   answer the label it is listed under."
   (let ((label (format nil "~a: escaped ~a: ~a"
                        (if (symbolp name)
                            (string-downcase (symbol-name name))
@@ -401,18 +406,17 @@
                        (%one-line (handler-case (princ-to-string condition)
                                     (error () "its report signalled an error"))
                                   200))))
-    (format t "  FAIL  ~a~%" label)
+    (format stream "  FAIL  ~a~%" label)
     (let ((*print-pretty* nil)
           (*print-readably* nil)
           (*print-length* 4)
           (*print-level* 3))
       (dolist (frame frames)
-        (format t "          ~a~%"
+        (format stream "          ~a~%"
                 (%one-line (handler-case (prin1-to-string frame)
                              (error () "a frame that could not be printed"))
                            110))))
-    (incf *tests-failed*)
-    (push label *failed-names*)))
+    label))
 
 (defun %worker-thread-p (thread)
   "True for a live worker thread of START-SERVER, each named web-skeleton-N."
@@ -424,49 +428,66 @@
          (sb-thread:thread-alive-p thread))))
 
 (defun %stop-what-a-test-left ()
-  "Stop the server workers still running after a test let a condition
-   escape, and wait for them, so that the next test does not begin beside
-   them. Mostly there are none, the test's own cleanups having stopped
-   them."
-  (let ((workers (remove-if-not #'%worker-thread-p (sb-thread:list-all-threads))))
-    (when workers
-      (format t "  NOTE  stopping ~d server worker~:p the test left running~%"
-              (length workers))
+  "Stop a server a test left running after it let a condition escape, and
+   wait for it, so that the next test does not begin beside it. Usually
+   there is none, the test's own cleanups having stopped it.
+
+   The wait is for the workers, and then for the run: the thread that
+   called START-SERVER, which looks at *SHUTDOWN* once per
+   *WORKER-WAKE-INTERVAL*, runs the shutdown hooks, and gives SIGTERM back
+   as it ends. *SHUTDOWN* is left T, as WITH-TEST-SERVER leaves it after
+   every teardown, and START-SERVER clears it as it begins. Cleared once
+   the workers had stopped, it could go unseen by the run, which would go
+   on holding its port's claim and SIGTERM, its hooks unrun."
+  (let ((workers (remove-if-not #'%worker-thread-p (sb-thread:list-all-threads)))
+        (runs web-skeleton::*runs-holding-sigterm*))
+    (when (or workers (plusp runs))
+      (format t "  NOTE  stopping what the test left running: ~d server~:p, ~
+                 ~d worker~:p~%"
+              runs (length workers))
       (setf web-skeleton::*shutdown* t)
       (dolist (thread workers)
         (sb-thread:join-thread thread :default nil
                                       :timeout (+ *drain-timeout* 5)))
-      (setf web-skeleton::*shutdown* nil))))
+      ;; Until no run holds SIGTERM, each giving it back as it ends.
+      (loop repeat (* 100 (+ *drain-timeout* 5))
+            until (zerop web-skeleton::*runs-holding-sigterm*)
+            do (sleep 0.01)))))
 
 (defun call-test (name thunk)
   "Run the test NAME by calling THUNK. A serious condition that escapes it,
-   other than an interactive interrupt, is the test's failure, and a server
-   it left running is stopped: see the section above. Answers true when a
-   condition escaped."
-  (let ((escaped
-          (block test
-            (handler-bind
-                ((serious-condition
-                   (lambda (condition)
-                     (unless (typep condition 'sb-sys:interactive-interrupt)
-                       (%record-escape
-                        name condition
+   other than an interactive interrupt, is the test's failure: see the
+   section above. Answers true when one escaped."
+  (let ((out *standard-output*)
+        (escapes '()))
+    (block test
+      (handler-bind
+          ((serious-condition
+             (lambda (condition)
+               (unless (typep condition 'sb-sys:interactive-interrupt)
+                 (push (%print-escape
+                        out name condition
                         ;; No frames after running out of stack or heap,
                         ;; where walking and printing them could run out
                         ;; again.
                         (unless (typep condition 'storage-condition)
                           (%escape-frames
                            (ignore-errors (sb-debug:list-backtrace :count 60)))))
-                       (return-from test t)))))
-              (funcall thunk)
-              nil))))
-    (when escaped
-      (%stop-what-a-test-left))
-    escaped))
+                       escapes)
+                 (return-from test)))))
+        (funcall thunk)))
+    (dolist (label (reverse escapes))
+      (incf *tests-failed*)
+      (push label *failed-names*))
+    (when escapes
+      (%stop-what-a-test-left)
+      t)))
 
 (defmacro run-tests (&body calls)
-  "Run each of CALLS, the call of one test function, through CALL-TEST,
-   named by its function."
+  "Run each of CALLS through CALL-TEST, under the name of the test function
+   it calls. Each is that function's plain call, such as (TEST-SHA1): a
+   form of another shape is named by its operator, so a (WHEN ...) would be
+   named WHEN."
   `(progn
      ,@(loop for call in calls
              collect `(call-test ',(first call) (lambda () ,call)))))
