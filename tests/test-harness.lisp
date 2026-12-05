@@ -64,6 +64,17 @@
 ;;; the harness system and carries the argument for why; the two helpers
 ;;; below are the shapes this file needs on top of it.
 
+(defun %parse-response (stream &rest keys)
+  "The harness's PARSE-TEST-RESPONSE, which it does not export, with KEYS."
+  (apply #'web-skeleton-test-harness::parse-test-response stream keys))
+
+(defun %parse-head (stream &key (if-incomplete nil))
+  "A response's head, read through the blank line ending it and no further,
+   for a response on a connection that stays open: PARSE-TEST-RESPONSE's
+   (values STATUS HEADERS NIL). NILs, by default, where no complete head
+   arrives."
+  (%parse-response stream :head-only t :if-incomplete if-incomplete))
+
 (defun read-to-eof-bounded (stream buf &key (seconds *test-read-timeout*))
   "Drain STREAM into BUF until it ends, giving up after SECONDS.
    Returns (values ENDED-P CLEAN-P).
@@ -413,11 +424,9 @@
    drain the response, return it as a UTF-8 string. Used for tests
    that need HTTP/1.0, pipelining, or otherwise non-default wire
    shapes that TEST-HTTP-REQUEST doesn't support."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp)))
+  (let ((socket (connect-to-test-server)))
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
            (let ((stream (sb-bsd-sockets:socket-make-stream
                           socket :input t :output t
                           :element-type '(unsigned-byte 8))))
@@ -617,11 +626,9 @@
    Expect: 100-continue gate, where a concatenated headers+body
    would short-circuit via the already-have-full-body branch and
    bypass the gate entirely."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp)))
+  (let ((socket (connect-to-test-server)))
     (unwind-protect
          (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
            (let ((stream (sb-bsd-sockets:socket-make-stream
                           socket :input t :output t
                           :element-type '(unsigned-byte 8))))
@@ -691,11 +698,9 @@
                     (declare (ignore req))
                     (setf reached-handler t)
                     (make-text-response 200 "should not reach")))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -735,11 +740,9 @@
                     (declare (ignore req))
                     (setf reached-handler t)
                     (make-text-response 200 "should not reach")))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -775,11 +778,9 @@
       (:handler (lambda (req)
                   (declare (ignore req))
                   (make-text-response 200 "should not reach")))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -828,11 +829,9 @@
                   (let ((resp (make-text-response 200 "bye")))
                     (set-response-header resp "connection" "close")
                     resp)))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -910,11 +909,9 @@
                           resp))))
              (t (make-error-response 404)))))
       (setf upstream-port *test-port*)
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp)))
+      (let ((socket (connect-to-test-server)))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let* ((stream (sb-bsd-sockets:socket-make-stream
                                socket :input t :output t
                                :element-type '(unsigned-byte 8)))
@@ -5137,11 +5134,9 @@
       (:handler (lambda (req)
                   (make-text-response
                    200 (format nil "path=~a" (http-request-path req)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5611,11 +5606,9 @@
                                     (http-request-body req)
                                     :external-format :utf-8)
                                    "-")))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5699,11 +5692,9 @@
                                (if (http-request-body req)
                                    (length (http-request-body req))
                                    -1)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5882,11 +5873,9 @@
       (:handler (lambda (req)
                   (make-text-response
                    200 (format nil "served=~a" (http-request-path req)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let* ((stream (sb-bsd-sockets:socket-make-stream
                              socket :input t :output t
                              :element-type '(unsigned-byte 8)))
@@ -5953,11 +5942,9 @@
                                (sb-ext:octets-to-string
                                 (http-request-body req)
                                 :external-format :ascii)))))
-    (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                 :type :stream :protocol :tcp)))
+    (let ((socket (connect-to-test-server)))
       (unwind-protect
            (progn
-             (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
              (let ((stream (sb-bsd-sockets:socket-make-stream
                             socket :input t :output t
                             :element-type '(unsigned-byte 8))))
@@ -5976,7 +5963,8 @@
                ;; server that skipped it would leave this read blocking
                ;; until the harness's bound expires.
                (check "chunked 100: the interim arrives before the body"
-                      (attempt (read-response-status-head stream)) 100)
+                      (attempt (%parse-head stream))
+                      100)
                ;; Now the body, in two chunks, so the walk resumes across
                ;; a wake-up rather than seeing it all at once.
                (write-sequence
@@ -6008,26 +5996,6 @@
                           (not (null (search "got=abcde" text))) t)))))
         (ignore-errors (sb-bsd-sockets:socket-close socket))))))
 
-(defun read-response-status-head (stream)
-  "Read through the CRLFCRLF ending a response's header block and return
-   the status. NIL if the peer closed, or the deadline passed, before a
-   complete block arrived.
-
-   PARSE-TEST-RESPONSE reads to end-of-stream, which is right for a
-   Connection: close request and wrong here — the point of the holder
-   connection below is that it stays open and keeps its slot, so there is
-   no EOF to wait for. This is what READ-UNTIL-BOUNDED's :UNTIL is for:
-   stop at the header terminator rather than at a close that will not
-   come."
-  (multiple-value-bind (buf reason)
-      (read-until-bounded
-       stream
-       :until (lambda (b fill) (web-skeleton::scan-crlf-crlf b 0 fill)))
-    (declare (ignore reason))
-    (let ((end (fill-pointer buf)))
-      (when (web-skeleton::scan-crlf-crlf buf 0 end)
-        (web-skeleton::parse-response-status buf 0 end)))))
-
 (defun claim-connection-slot (&key (attempts 40))
   "Open a keep-alive connection and return its socket once the server has
    accepted it, or NIL if it never does.
@@ -6042,12 +6010,10 @@
   (let ((crlf (coerce '(#\Return #\Linefeed) 'string)))
     (dotimes (i attempts)
       (declare (ignorable i))
-      (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                   :type :stream :protocol :tcp))
+      (let ((socket (connect-to-test-server))
             (kept nil))
         (unwind-protect
              (progn
-               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
                (let ((stream (sb-bsd-sockets:socket-make-stream
                               socket :input t :output t
                               :element-type '(unsigned-byte 8))))
@@ -6063,67 +6029,12 @@
                  ;; A 200 read to the end of its headers proves the handler
                  ;; ran, which proves the connection is accepted and
                  ;; registered. Anything else means the worker was full.
-                 (when (eql (read-response-status-head stream) 200)
+                 (when (eql (%parse-head stream) 200)
                    (setf kept t)
                    (return-from claim-connection-slot socket))))
           (unless kept
             (ignore-errors (sb-bsd-sockets:socket-close socket))
             (sleep 0.02)))))))
-
-(defun request-expecting-refusal ()
-  "Send a request the server is expected to refuse and return what came
-   back: (values STATUS HEADERS BODY-STRING).
-
-   Hand-rolled rather than routed through TEST-HTTP-REQUEST because a
-   refusal that answers nothing leaves PARSE-TEST-RESPONSE with no header
-   block to parse, and it signals. That silence is a regression worth
-   reporting as a failed check rather than a backtrace that takes the
-   rest of the suite down with it, so this returns NILs instead."
-  (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                               :type :stream :protocol :tcp))
-        (crlf (coerce '(#\Return #\Linefeed) 'string)))
-    (unwind-protect
-         (progn
-           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) *test-port*)
-           (let ((stream (sb-bsd-sockets:socket-make-stream
-                          socket :input t :output t
-                          :element-type '(unsigned-byte 8)))
-                 (buf (make-array 4096 :element-type '(unsigned-byte 8)
-                                       :fill-pointer 0 :adjustable t)))
-             (write-sequence
-              (sb-ext:string-to-octets
-               (concatenate 'string
-                            "GET / HTTP/1.1" crlf
-                            "Host: localhost" crlf
-                            "Connection: close" crlf crlf)
-               :external-format :ascii)
-              stream)
-             (force-output stream)
-             ;; A refused connection can end in a reset rather than an
-             ;; ordinary close, which READ-TO-EOF-BOUNDED reports as
-             ;; unclean. Only the bytes matter here — whether the close
-             ;; was graceful is the accept-time race, asserted where it
-             ;; is decidable rather than here.
-             (read-to-eof-bounded stream buf :seconds 10)
-             (let* ((end (fill-pointer buf))
-                    (header-end (web-skeleton::scan-crlf-crlf buf 0 end)))
-               (if (null header-end)
-                   (values nil nil nil)
-                   (let* ((status (web-skeleton::parse-response-status
-                                   buf 0 end))
-                          (first-crlf (web-skeleton::scan-crlf buf 0 header-end))
-                          (headers (when first-crlf
-                                     (web-skeleton::parse-headers-bytes
-                                      buf (+ first-crlf 2) (+ header-end 4))))
-                          (body-start (+ header-end 4))
-                          (body (when (> end body-start)
-                                  (handler-case
-                                      (sb-ext:octets-to-string
-                                       (subseq buf body-start end)
-                                       :external-format :utf-8)
-                                    (error () nil)))))
-                     (values status headers body))))))
-      (ignore-errors (sb-bsd-sockets:socket-close socket)))))
 
 (defun wait-until-readable (socket &key (attempts 400))
   "Wait until SOCKET has bytes queued, without consuming them.
@@ -6244,7 +6155,7 @@
                       ;; TEST-REFUSE-CONNECTION-DRAINS, which establishes
                       ;; the precondition this path cannot.
                       (multiple-value-bind (status headers body)
-                          (request-expecting-refusal)
+                          (test-http-request :get "/" :if-incomplete nil)
                         (check "refused connection gets 503" status 503)
                         (check "refusal carries Retry-After"
                                (cdr (assoc "retry-after" headers
@@ -6303,7 +6214,9 @@
                     (check "control: the one slot is taken" (not (null holder)) t)
                     (when holder
                       (let ((refused (loop repeat 50
-                                           count (eql (values (request-expecting-refusal))
+                                           count (eql (values (test-http-request
+                                                               :get "/"
+                                                               :if-incomplete nil))
                                                       503))))
                         (check "control: fifty connections were refused" refused 50))
                       (let ((k nil) (deadline (+ (get-universal-time) 6)))
@@ -6355,14 +6268,14 @@
                   (progn
                     (setf web-skeleton::*descriptor-limit* 1)
                     (multiple-value-bind (status headers body)
-                        (request-expecting-refusal)
+                        (test-http-request :get "/" :if-incomplete nil)
                       (check "near the limit, a new connection gets 503" status 503)
                       (check "with Retry-After"
                              (cdr (assoc "retry-after" headers :test #'string-equal))
                              "2")
                       (check "and the refusal's body"
                              (and body (search "connection limit" body) t) t))
-                    (request-expecting-refusal))
+                    (test-http-request :get "/" :if-incomplete nil))
                (setf web-skeleton::*descriptor-limit* recorded))
              (check "control: at the real limit the next one is served"
                     (nth-value 0 (test-http-request :get "/"))
@@ -11098,145 +11011,360 @@
       (check "census e2e: outbound returns to 0"
              (census-await :outbound 0) 0))))
 
+(defun test-harness-parse-test-response-keywords ()
+  "PARSE-TEST-RESPONSE's HEAD-ONLY stops at the end of the header block, at
+   once on a connection that stays open, and leaves the body on the stream.
+   Its IF-INCOMPLETE NIL answers NILs where a response is cut short before a
+   complete header block, which by default signals."
+  (format t "~%Harness: PARSE-TEST-RESPONSE's HEAD-ONLY and IF-INCOMPLETE~%")
+  (let ((crlf (coerce '(#\Return #\Linefeed) 'string)))
+    (flet ((pair-with (text &key close)
+             ;; (values READING-STREAM WRITING-SOCKET READING-SOCKET)
+             (multiple-value-bind (server client) (%loopback-pair)
+               (let ((out (sb-bsd-sockets:socket-make-stream
+                           client :output t :element-type '(unsigned-byte 8))))
+                 (write-sequence (sb-ext:string-to-octets
+                                  text :external-format :latin-1)
+                                 out)
+                 (force-output out)
+                 (when close
+                   (sb-bsd-sockets:socket-close client))
+                 (values (sb-bsd-sockets:socket-make-stream
+                          server :input t :element-type '(unsigned-byte 8))
+                         client server)))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A: 1~a~aBODY" crlf crlf crlf))
+        (unwind-protect
+             (let* ((started (get-internal-real-time))
+                    (answer (attempt
+                             (multiple-value-bind (status headers body)
+                                 (%parse-head in :if-incomplete :error)
+                               (list status
+                                     (cdr (assoc "x-a" headers :test #'string-equal))
+                                     body))))
+                    (seconds (/ (- (get-internal-real-time) started)
+                                internal-time-units-per-second))
+                    ;; Bounded: a reader that read past the head has taken
+                    ;; the body already, and an unbounded read would wait
+                    ;; on a connection that stays open.
+                    (rest (sb-ext:octets-to-string
+                           (read-until-bounded in
+                                               :until (lambda (bytes fill)
+                                                        (declare (ignore bytes))
+                                                        (>= fill 4))
+                                               :seconds 2)
+                           :external-format :latin-1)))
+               (check "parse-test-response :head-only: the head, at once, on a connection that stays open"
+                      (list answer (< seconds 2))
+                      '((200 "1" nil) t))
+               (check "parse-test-response :head-only: and the body is left on the stream"
+                      rest "BODY"))
+          (ignore-errors (sb-bsd-sockets:socket-close client))
+          (ignore-errors (sb-bsd-sockets:socket-close server))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A" crlf) :close t)
+        (declare (ignore client))
+        (unwind-protect
+             (check "parse-test-response :if-incomplete nil: NILs for a response cut short"
+                    (attempt (multiple-value-list
+                              (%parse-response in :if-incomplete nil)))
+                    '(nil nil nil))
+          (ignore-errors (sb-bsd-sockets:socket-close server))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A" crlf) :close t)
+        (declare (ignore client))
+        (unwind-protect
+             (check "parse-test-response: by default, a response cut short signals"
+                    (let ((answer (attempt (%parse-response in))))
+                      (and (stringp answer)
+                           (not (null (search "peer closed before a complete response"
+                                              answer)))))
+                    t)
+          (ignore-errors (sb-bsd-sockets:socket-close server)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; The runner's own catch
+;;;
+;;; CALL-TEST, in tests/run.lisp, is what every suite runs its tests
+;;; through. These run it with counters of their own, so the escapes they
+;;; provoke count nowhere else.
+;;; ---------------------------------------------------------------------------
+
+(defun %escape-on-purpose (text)
+  "Signal TEXT as an error. A test calls it where the frame of its own that
+   called it must stay on the stack: a call to ERROR in tail position can
+   take the caller's frame."
+  (error text))
+
+(defun %call-test-aside (name thunk)
+  "Run THUNK through CALL-TEST as the test NAME, with counters of its own.
+   Answers (values ESCAPED FAILED PASSED LISTED OUTPUT): what CALL-TEST
+   answered, the counts, the failures listed, and what it printed."
+  (let (escaped failed passed listed)
+    (let ((output (with-output-to-string (*standard-output*)
+                    (let ((*tests-passed* 0)
+                          (*tests-failed* 0)
+                          (*failed-names* nil))
+                      (setf escaped (call-test name thunk)
+                            failed *tests-failed*
+                            passed *tests-passed*
+                            listed *failed-names*)))))
+      (values escaped failed passed listed output))))
+
+(defun test-runner-an-escape-is-its-tests-failure ()
+  "A condition a test lets escape is that test's failure, printed with the
+   test's own frames, and the run goes on. An interactive interrupt goes
+   past, so Ctrl-C still stops a run."
+  (format t "~%Runner: a condition a test lets escape is that test's failure~%")
+  (multiple-value-bind (escaped failed passed listed output)
+      (%call-test-aside 'a-test-that-escapes
+                        (lambda ()
+                          (check "a check before the escape" t t)
+                          (%escape-on-purpose "an escape on purpose")
+                          (check "a check after the escape" t t)))
+    (check "runner: an error a test lets escape is one failure, after the checks before it"
+           (list escaped failed passed)
+           '(t 1 1))
+    (check "runner: listed under the test's name, with what escaped"
+           listed
+           '("a-test-that-escapes: escaped SIMPLE-ERROR: an escape on purpose"))
+    (check "runner: printed with the test's frames, not the signal's or the runner's"
+           (list (not (null (search "FAIL  a-test-that-escapes: escaped" output)))
+                 (not (null (search "TEST-RUNNER-AN-ESCAPE-IS-ITS-TESTS-FAILURE"
+                                    output)))
+                 (not (null (search "%SIGNAL" output)))
+                 (not (null (search "CALL-TEST" output))))
+           '(t t nil nil)))
+  (multiple-value-bind (escaped failed passed listed)
+      (%call-test-aside 'a-test-that-runs-out
+                        (lambda () (error 'storage-condition)))
+    (declare (ignore passed))
+    (check "runner: a serious condition that is not an error is a failure too"
+           (list escaped failed
+                 (not (null (search "a-test-that-runs-out: escaped STORAGE-CONDITION"
+                                    (or (first listed) "")))))
+           '(t 1 t)))
+  (multiple-value-bind (escaped failed passed listed)
+      (%call-test-aside 'a-test-that-passes
+                        (lambda () (check "a check that holds" t t)))
+    (check "runner: a test that ends of itself is left as it is"
+           (list escaped failed passed listed)
+           '(nil 0 1 nil)))
+  (check "runner: an interactive interrupt goes past, so Ctrl-C still stops a run"
+         (handler-case
+             (progn
+               (%call-test-aside 'a-test-that-is-interrupted
+                                 (lambda ()
+                                   (error 'sb-sys:interactive-interrupt)))
+               :held)
+           (sb-sys:interactive-interrupt () :went-past))
+         :went-past))
+
+(defun test-runner-stops-a-server-a-test-left-running ()
+  "A server a test left running when it let a condition escape is stopped
+   before the next test begins, so that test does not begin beside it.
+   Only this test's own workers are looked at: a worker another test left
+   inside a slow handler on purpose may still be finishing."
+  (format t "~%Runner: a server an escaping test left running is stopped~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (up (sb-thread:make-semaphore :name "left-server-up"))
+        (server nil)
+        (ours nil)
+        (seen nil))
+    (setf web-skeleton::*shutdown-hooks* nil
+          *drain-timeout* 1
+          *worker-wake-interval* 0.05)
+    (unwind-protect
+         (multiple-value-bind (escaped failed passed listed output)
+             (%call-test-aside
+              'a-test-that-leaves-a-server
+              (lambda ()
+                (let ((before (remove-if-not #'%worker-thread-p
+                                             (sb-thread:list-all-threads))))
+                  (setf server
+                        (sb-thread:make-thread
+                         (lambda ()
+                           (start-server
+                            :host #(127 0 0 1) :port 0 :workers 2
+                            :on-listen (lambda (p)
+                                         (declare (ignore p))
+                                         (sb-thread:signal-semaphore up))
+                            :handler (lambda (req)
+                                       (declare (ignore req))
+                                       (make-text-response 200 "left"))))
+                         :name "left-server"))
+                  (sb-thread:wait-on-semaphore up :timeout 10)
+                  (setf ours (set-difference
+                              (remove-if-not #'%worker-thread-p
+                                             (sb-thread:list-all-threads))
+                              before))
+                  (%escape-on-purpose "an escape with a server running")
+                  nil)))
+           (declare (ignore passed listed))
+           (setf seen (list escaped failed (length ours)
+                            (not (null (search "server workers the test left running"
+                                               output)))
+                            (notany #'sb-thread:thread-alive-p ours))))
+      (when server
+        (ignore-errors (sb-thread:join-thread server :default nil :timeout 5))
+        (when (sb-thread:thread-alive-p server)
+          (setf web-skeleton::*shutdown* t)
+          (ignore-errors (sb-thread:join-thread server :default nil :timeout 10))
+          (setf web-skeleton::*shutdown* nil)))
+      (setf web-skeleton::*shutdown-hooks* saved-hooks
+            *drain-timeout* saved-drain
+            *worker-wake-interval* saved-poll))
+    ;; Once the server's thread has ended, so that its last log line is not
+    ;; written to the same stream while this prints.
+    (check "runner: a server an escaping test left running is stopped before the next test"
+           seen
+           '(t 1 2 t t))))
+
 (defun test-harness ()
   (setf *tests-passed* 0
         *tests-failed* 0
         *failed-names* nil)
   (format t "~%=== Test Harness Tests ===~%")
   ;; Unit tests first (fast)
-  (test-harness-make-test-request)
-  (test-harness-make-test-ws-frame)
-  ;; End-to-end tests (~1-2s each due to server teardown)
-  (test-harness-basic-get)
-  (test-harness-post-with-body)
-  (test-harness-shutdown-hook-e2e)
-  (test-harness-expect-100-continue-e2e)
-  (test-harness-head-fetch-e2e)
-  (test-harness-body-at-max-size-e2e)
-  (test-harness-large-body-grows-the-buffer-e2e)
-  (test-harness-split-head-then-pipelined-e2e)
-  (test-harness-full-buffer-answered-promptly-e2e)
-  (test-harness-pipelined-with-fin-e2e)
-  (test-worker-id-is-public-and-holds-still-per-connection)
-  (test-connection-serial-does-not-repeat-when-an-fd-does)
-  (test-connection-serial-survives-a-worker-restart)
-  (test-harness-pipelined-after-body-e2e)
-  (test-harness-empty-lines-before-a-request-line-e2e)
-  (test-harness-chunked-keepalive-e2e)
-  (test-harness-chunked-trailer-smuggle-e2e)
-  (test-harness-chunked-body-cap-e2e)
-  (test-harness-chunked-expect-100-continue-e2e)
-  (test-harness-cached-response-survives-head-e2e)
-  (test-harness-a-head-with-no-fields-e2e)
-  (test-harness-host-field-e2e)
-  (test-harness-content-length-spellings-e2e)
-  (test-harness-http10-keepalive-no-mutation-e2e)
-  (test-harness-http10-expect-100-continue-no-fire-e2e)
-  (test-harness-expect-417-on-unknown-e2e)
-  (test-harness-expect-417-on-unknown-no-body-e2e)
-  (test-harness-expect-417-head-no-body-e2e)
-  (test-harness-connection-header-split-e2e)
-  (test-harness-handler-connection-close-honored-e2e)
-  (test-harness-fetch-callback-connection-close-honored-e2e)
-  (test-harness-awaiting-timeout-answers-504-e2e)
-  (test-harness-close-delimited-fetch-e2e)
-  (test-harness-fetch-latin-1-header-e2e)
-  (test-harness-accept-failure-is-retried-e2e)
-  (test-harness-a-clock-step-moves-no-deadline-e2e)
-  (test-harness-client-errors-log-once-a-minute-e2e)
-  (test-harness-a-handler-that-raises-logs-a-line-not-a-flood-e2e)
-  (test-harness-a-burst-that-ends-has-its-count-logged-e2e)
-  (test-harness-a-stopping-worker-logs-what-it-held-back-e2e)
-  (test-harness-outbound-head-budget-and-search-e2e)
-  (test-harness-dns-all-addresses-refused-e2e)
-  (test-harness-address-filter-asked-once-e2e)
-  (test-harness-hostname-fetches-leave-no-zombie-e2e)
-  (test-harness-http11-server-close-stamps-connection-close-e2e)
-  (test-refuse-connection-drains)
-  (test-harness-connection-limit-e2e)
-  (test-harness-refusals-are-reported-not-logged-each)
-  (test-harness-descriptor-limit-e2e)
-  (test-harness-workers-zero-rejected)
-  (test-harness-write-stall-timeout-zero-rejected)
-  (test-harness-write-backlog-minimum-rejected)
-  (test-harness-fetch-stream-plain-e2e)
-  (test-harness-fetch-stream-plain-read-timeout-e2e)
-  (test-harness-fetch-stream-plain-lines-arrive-as-sent-e2e)
-  (test-harness-fetch-stream-plain-write-timeout-e2e)
-  (test-harness-fetch-bodiless-status-kept-alive-e2e)
-  (test-harness-fetch-non-chunked-coding-e2e)
-  (test-harness-upstream-header-limits-e2e)
-  (test-harness-serves-without-tls-e2e)
-  (test-harness-a-worker-left-behind-stays-with-its-run)
-  (test-harness-drain-closes-a-keep-alive-response-it-let-finish)
-  (test-harness-port-zero-reported)
-  (test-harness-port-zero-workers-share-one-port)
-  (test-harness-a-port-that-cannot-be-bound-fails-the-start)
-  (test-harness-a-start-refused-at-its-bind-leaves-a-running-server-alone)
-  (test-harness-a-port-claim-has-one-holder)
-  (test-harness-a-claimed-port-refuses-a-second-server)
-  (test-harness-a-claim-held-where-nothing-listens-refuses-nothing)
-  (test-harness-a-held-claim-refuses-by-what-listens)
-  (test-harness-a-claim-asking-that-fails-in-the-look-is-not-the-claim)
-  (test-harness-a-listener-with-no-claim-refuses-a-start)
-  (test-harness-starts-past-a-held-claim-go-one-at-a-time)
-  (test-harness-a-stopped-server-puts-sbcls-sigterm-handler-back)
-  (test-harness-a-replaced-run-returns-and-leaves-the-later-run-its-own)
-  (test-harness-a-superseded-run-lets-go-of-its-claim)
-  (test-harness-a-drain-closes-its-listener-first)
-  (test-harness-a-kernel-chosen-port-is-claimed-too)
-  (test-harness-streaming-e2e)
-  (test-harness-sse-e2e)
-  (test-harness-sse-keepalive-framed-e2e)
-  (test-harness-fetch-on-body-e2e)
-  (test-harness-fetch-on-body-content-length-e2e)
-  (test-fetch-ok-eof-walks-the-bytes)
-  (test-harness-fetch-on-body-eof-together-e2e)
-  (test-harness-fetch-on-body-truncated-chunked-e2e)
-  (test-harness-fetch-on-body-relays-past-the-cap-e2e)
-  (test-harness-fetch-into-relays-past-the-cap-e2e)
-  (test-harness-fetch-on-body-stop-parked-e2e)
-  (test-harness-stream-does-not-hold-worker-e2e)
-  (test-harness-census-outbound-returns-to-zero-e2e)
-  (test-harness-fetch-into-refusals)
-  (test-harness-fetch-into-setup-failure)
-  (test-harness-detached-deadline-sweep)
-  (test-harness-detached-deadline-spares-a-draining-pause)
-  (test-harness-fetch-into-relay-e2e)
-  (test-harness-fetch-into-relays-to-a-slow-client-e2e)
-  (test-harness-fetch-into-chained-e2e)
-  (test-harness-fetch-into-dns-failure-e2e)
-  (test-harness-ipv6-listener-e2e)
+  (run-tests
+    (test-harness-make-test-request)
+    (test-harness-make-test-ws-frame)
+    (test-harness-parse-test-response-keywords)
+    (test-runner-an-escape-is-its-tests-failure)
+    ;; End-to-end tests (~1-2s each due to server teardown)
+    (test-harness-basic-get)
+    (test-harness-post-with-body)
+    (test-harness-shutdown-hook-e2e)
+    (test-harness-expect-100-continue-e2e)
+    (test-harness-head-fetch-e2e)
+    (test-harness-body-at-max-size-e2e)
+    (test-harness-large-body-grows-the-buffer-e2e)
+    (test-harness-split-head-then-pipelined-e2e)
+    (test-harness-full-buffer-answered-promptly-e2e)
+    (test-harness-pipelined-with-fin-e2e)
+    (test-worker-id-is-public-and-holds-still-per-connection)
+    (test-connection-serial-does-not-repeat-when-an-fd-does)
+    (test-connection-serial-survives-a-worker-restart)
+    (test-harness-pipelined-after-body-e2e)
+    (test-harness-empty-lines-before-a-request-line-e2e)
+    (test-harness-chunked-keepalive-e2e)
+    (test-harness-chunked-trailer-smuggle-e2e)
+    (test-harness-chunked-body-cap-e2e)
+    (test-harness-chunked-expect-100-continue-e2e)
+    (test-harness-cached-response-survives-head-e2e)
+    (test-harness-a-head-with-no-fields-e2e)
+    (test-harness-host-field-e2e)
+    (test-harness-content-length-spellings-e2e)
+    (test-harness-http10-keepalive-no-mutation-e2e)
+    (test-harness-http10-expect-100-continue-no-fire-e2e)
+    (test-harness-expect-417-on-unknown-e2e)
+    (test-harness-expect-417-on-unknown-no-body-e2e)
+    (test-harness-expect-417-head-no-body-e2e)
+    (test-harness-connection-header-split-e2e)
+    (test-harness-handler-connection-close-honored-e2e)
+    (test-harness-fetch-callback-connection-close-honored-e2e)
+    (test-harness-awaiting-timeout-answers-504-e2e)
+    (test-harness-close-delimited-fetch-e2e)
+    (test-harness-fetch-latin-1-header-e2e)
+    (test-harness-accept-failure-is-retried-e2e)
+    (test-harness-a-clock-step-moves-no-deadline-e2e)
+    (test-harness-client-errors-log-once-a-minute-e2e)
+    (test-harness-a-handler-that-raises-logs-a-line-not-a-flood-e2e)
+    (test-harness-a-burst-that-ends-has-its-count-logged-e2e)
+    (test-harness-a-stopping-worker-logs-what-it-held-back-e2e)
+    (test-harness-outbound-head-budget-and-search-e2e)
+    (test-harness-dns-all-addresses-refused-e2e)
+    (test-harness-address-filter-asked-once-e2e)
+    (test-harness-hostname-fetches-leave-no-zombie-e2e)
+    (test-harness-http11-server-close-stamps-connection-close-e2e)
+    (test-refuse-connection-drains)
+    (test-harness-connection-limit-e2e)
+    (test-harness-refusals-are-reported-not-logged-each)
+    (test-harness-descriptor-limit-e2e)
+    (test-harness-workers-zero-rejected)
+    (test-harness-write-stall-timeout-zero-rejected)
+    (test-harness-write-backlog-minimum-rejected)
+    (test-harness-fetch-stream-plain-e2e)
+    (test-harness-fetch-stream-plain-read-timeout-e2e)
+    (test-harness-fetch-stream-plain-lines-arrive-as-sent-e2e)
+    (test-harness-fetch-stream-plain-write-timeout-e2e)
+    (test-harness-fetch-bodiless-status-kept-alive-e2e)
+    (test-harness-fetch-non-chunked-coding-e2e)
+    (test-harness-upstream-header-limits-e2e)
+    (test-harness-serves-without-tls-e2e)
+    (test-harness-a-worker-left-behind-stays-with-its-run)
+    (test-harness-drain-closes-a-keep-alive-response-it-let-finish)
+    (test-harness-port-zero-reported)
+    (test-harness-port-zero-workers-share-one-port)
+    (test-harness-a-port-that-cannot-be-bound-fails-the-start)
+    (test-harness-a-start-refused-at-its-bind-leaves-a-running-server-alone)
+    (test-harness-a-port-claim-has-one-holder)
+    (test-harness-a-claimed-port-refuses-a-second-server)
+    (test-harness-a-claim-held-where-nothing-listens-refuses-nothing)
+    (test-harness-a-held-claim-refuses-by-what-listens)
+    (test-harness-a-claim-asking-that-fails-in-the-look-is-not-the-claim)
+    (test-harness-a-listener-with-no-claim-refuses-a-start)
+    (test-harness-starts-past-a-held-claim-go-one-at-a-time)
+    (test-harness-a-stopped-server-puts-sbcls-sigterm-handler-back)
+    (test-harness-a-replaced-run-returns-and-leaves-the-later-run-its-own)
+    (test-harness-a-superseded-run-lets-go-of-its-claim)
+    (test-harness-a-drain-closes-its-listener-first)
+    (test-harness-a-kernel-chosen-port-is-claimed-too)
+    (test-harness-streaming-e2e)
+    (test-harness-sse-e2e)
+    (test-harness-sse-keepalive-framed-e2e)
+    (test-harness-fetch-on-body-e2e)
+    (test-harness-fetch-on-body-content-length-e2e)
+    (test-fetch-ok-eof-walks-the-bytes)
+    (test-harness-fetch-on-body-eof-together-e2e)
+    (test-harness-fetch-on-body-truncated-chunked-e2e)
+    (test-harness-fetch-on-body-relays-past-the-cap-e2e)
+    (test-harness-fetch-into-relays-past-the-cap-e2e)
+    (test-harness-fetch-on-body-stop-parked-e2e)
+    (test-harness-stream-does-not-hold-worker-e2e)
+    (test-harness-census-outbound-returns-to-zero-e2e)
+    (test-harness-fetch-into-refusals)
+    (test-harness-fetch-into-setup-failure)
+    (test-harness-detached-deadline-sweep)
+    (test-harness-detached-deadline-spares-a-draining-pause)
+    (test-harness-fetch-into-relay-e2e)
+    (test-harness-fetch-into-relays-to-a-slow-client-e2e)
+    (test-harness-fetch-into-chained-e2e)
+    (test-harness-fetch-into-dns-failure-e2e)
+    (test-harness-ipv6-listener-e2e)
 
-  (test-harness-fetch-into-upstream-stalls-e2e)
-  (test-harness-fetch-into-refuses-malformed-chunks-e2e)
-  (test-harness-body-handler-e2e)
-  (test-harness-receive-body-e2e)
-  (test-harness-receive-body-paused-e2e)
-  (test-harness-receive-body-refused-from-a-callback-e2e)
-  (test-harness-paused-body-waits-on-its-fetch-e2e)
-  (test-harness-receive-multipart-e2e)
-  (test-harness-receive-multipart-paused-e2e)
-  (test-harness-body-refused-from-inside-its-callback-e2e)
-  (test-harness-streamed-request-body-e2e)
-  (test-harness-forward-body-unstartable-as-the-server-stops-e2e)
-  (test-harness-a-send-before-its-fetch-starts-e2e)
-  (test-harness-form-file-forwarded-e2e)
-  (test-harness-streamed-request-body-timing-e2e)
-  (test-harness-then-answers-with-a-started-fetch-e2e)
-  (test-harness-streamed-request-body-from-a-tick-e2e)
-  (test-harness-answer-paused-while-the-request-goes-out-e2e)
-  (test-harness-fetch-falls-back-to-the-next-address-e2e)
-  (test-harness-a-response-is-written-from-its-read-e2e)
-  (test-harness-body-stall-e2e)
-  (test-harness-fetch-into-target-closed-e2e)
-  (test-harness-a-fetch-ends-with-what-it-was-started-for-e2e)
-  (test-fetch-stop-ends-the-pass-at-its-chunk)
-  (test-fetch-stop-ignores-the-failure-disposition)
-  (test-fetch-failure-disposition-both-directions)
-  (test-fetch-aborted-ws-at-the-backlog-bound)
-  (test-fetch-failure-disposition-crosses-the-seam)
-  (test-fetch-into-refuses-a-foreign-connection)
-  (test-harness-fetch-into-stop-e2e)
+    (test-harness-fetch-into-upstream-stalls-e2e)
+    (test-harness-fetch-into-refuses-malformed-chunks-e2e)
+    (test-harness-body-handler-e2e)
+    (test-harness-receive-body-e2e)
+    (test-harness-receive-body-paused-e2e)
+    (test-harness-receive-body-refused-from-a-callback-e2e)
+    (test-harness-paused-body-waits-on-its-fetch-e2e)
+    (test-harness-receive-multipart-e2e)
+    (test-harness-receive-multipart-paused-e2e)
+    (test-harness-body-refused-from-inside-its-callback-e2e)
+    (test-harness-streamed-request-body-e2e)
+    (test-harness-forward-body-unstartable-as-the-server-stops-e2e)
+    (test-harness-a-send-before-its-fetch-starts-e2e)
+    (test-harness-form-file-forwarded-e2e)
+    (test-harness-streamed-request-body-timing-e2e)
+    (test-harness-then-answers-with-a-started-fetch-e2e)
+    (test-harness-streamed-request-body-from-a-tick-e2e)
+    (test-harness-answer-paused-while-the-request-goes-out-e2e)
+    (test-harness-fetch-falls-back-to-the-next-address-e2e)
+    (test-harness-a-response-is-written-from-its-read-e2e)
+    (test-harness-body-stall-e2e)
+    (test-harness-fetch-into-target-closed-e2e)
+    (test-harness-a-fetch-ends-with-what-it-was-started-for-e2e)
+    (test-fetch-stop-ends-the-pass-at-its-chunk)
+    (test-fetch-stop-ignores-the-failure-disposition)
+    (test-fetch-failure-disposition-both-directions)
+    (test-fetch-aborted-ws-at-the-backlog-bound)
+    (test-fetch-failure-disposition-crosses-the-seam)
+    (test-fetch-into-refuses-a-foreign-connection)
+    (test-harness-fetch-into-stop-e2e)
+    (test-runner-stops-a-server-a-test-left-running))
   (report-suite "Harness")
   (zerop *tests-failed*))
