@@ -64,6 +64,17 @@
 ;;; the harness system and carries the argument for why; the two helpers
 ;;; below are the shapes this file needs on top of it.
 
+(defun %parse-response (stream &rest keys)
+  "The harness's PARSE-TEST-RESPONSE, which it does not export, with KEYS."
+  (apply #'web-skeleton-test-harness::parse-test-response stream keys))
+
+(defun %parse-head (stream &key (if-incomplete nil))
+  "A response's head, read through the blank line ending it and no further,
+   for a response on a connection that stays open: PARSE-TEST-RESPONSE's
+   (values STATUS HEADERS NIL). NILs, by default, where no complete head
+   arrives."
+  (%parse-response stream :head-only t :if-incomplete if-incomplete))
+
 (defun read-to-eof-bounded (stream buf &key (seconds *test-read-timeout*))
   "Drain STREAM into BUF until it ends, giving up after SECONDS.
    Returns (values ENDED-P CLEAN-P).
@@ -5952,7 +5963,8 @@
                ;; server that skipped it would leave this read blocking
                ;; until the harness's bound expires.
                (check "chunked 100: the interim arrives before the body"
-                      (attempt (read-response-status-head stream)) 100)
+                      (attempt (%parse-head stream))
+                      100)
                ;; Now the body, in two chunks, so the walk resumes across
                ;; a wake-up rather than seeing it all at once.
                (write-sequence
@@ -5983,26 +5995,6 @@
                    (check "chunked 100: the whole body arrived decoded"
                           (not (null (search "got=abcde" text))) t)))))
         (ignore-errors (sb-bsd-sockets:socket-close socket))))))
-
-(defun read-response-status-head (stream)
-  "Read through the CRLFCRLF ending a response's header block and return
-   the status. NIL if the peer closed, or the deadline passed, before a
-   complete block arrived.
-
-   PARSE-TEST-RESPONSE reads to end-of-stream, which is right for a
-   Connection: close request and wrong here — the point of the holder
-   connection below is that it stays open and keeps its slot, so there is
-   no EOF to wait for. This is what READ-UNTIL-BOUNDED's :UNTIL is for:
-   stop at the header terminator rather than at a close that will not
-   come."
-  (multiple-value-bind (buf reason)
-      (read-until-bounded
-       stream
-       :until (lambda (b fill) (web-skeleton::scan-crlf-crlf b 0 fill)))
-    (declare (ignore reason))
-    (let ((end (fill-pointer buf)))
-      (when (web-skeleton::scan-crlf-crlf buf 0 end)
-        (web-skeleton::parse-response-status buf 0 end)))))
 
 (defun claim-connection-slot (&key (attempts 40))
   "Open a keep-alive connection and return its socket once the server has
@@ -6037,65 +6029,12 @@
                  ;; A 200 read to the end of its headers proves the handler
                  ;; ran, which proves the connection is accepted and
                  ;; registered. Anything else means the worker was full.
-                 (when (eql (read-response-status-head stream) 200)
+                 (when (eql (%parse-head stream) 200)
                    (setf kept t)
                    (return-from claim-connection-slot socket))))
           (unless kept
             (ignore-errors (sb-bsd-sockets:socket-close socket))
             (sleep 0.02)))))))
-
-(defun request-expecting-refusal ()
-  "Send a request the server is expected to refuse and return what came
-   back: (values STATUS HEADERS BODY-STRING).
-
-   Hand-rolled rather than routed through TEST-HTTP-REQUEST because a
-   refusal that answers nothing leaves PARSE-TEST-RESPONSE with no header
-   block to parse, and it signals. That silence is a regression worth
-   reporting as a failed check rather than a backtrace that takes the
-   rest of the suite down with it, so this returns NILs instead."
-  (let ((socket (connect-to-test-server))
-        (crlf (coerce '(#\Return #\Linefeed) 'string)))
-    (unwind-protect
-         (progn
-           (let ((stream (sb-bsd-sockets:socket-make-stream
-                          socket :input t :output t
-                          :element-type '(unsigned-byte 8)))
-                 (buf (make-array 4096 :element-type '(unsigned-byte 8)
-                                       :fill-pointer 0 :adjustable t)))
-             (write-sequence
-              (sb-ext:string-to-octets
-               (concatenate 'string
-                            "GET / HTTP/1.1" crlf
-                            "Host: localhost" crlf
-                            "Connection: close" crlf crlf)
-               :external-format :ascii)
-              stream)
-             (force-output stream)
-             ;; A refused connection can end in a reset rather than an
-             ;; ordinary close, which READ-TO-EOF-BOUNDED reports as
-             ;; unclean. Only the bytes matter here — whether the close
-             ;; was graceful is the accept-time race, asserted where it
-             ;; is decidable rather than here.
-             (read-to-eof-bounded stream buf :seconds 10)
-             (let* ((end (fill-pointer buf))
-                    (header-end (web-skeleton::scan-crlf-crlf buf 0 end)))
-               (if (null header-end)
-                   (values nil nil nil)
-                   (let* ((status (web-skeleton::parse-response-status
-                                   buf 0 end))
-                          (first-crlf (web-skeleton::scan-crlf buf 0 header-end))
-                          (headers (when first-crlf
-                                     (web-skeleton::parse-headers-bytes
-                                      buf (+ first-crlf 2) (+ header-end 4))))
-                          (body-start (+ header-end 4))
-                          (body (when (> end body-start)
-                                  (handler-case
-                                      (sb-ext:octets-to-string
-                                       (subseq buf body-start end)
-                                       :external-format :utf-8)
-                                    (error () nil)))))
-                     (values status headers body))))))
-      (ignore-errors (sb-bsd-sockets:socket-close socket)))))
 
 (defun wait-until-readable (socket &key (attempts 400))
   "Wait until SOCKET has bytes queued, without consuming them.
@@ -6216,7 +6155,7 @@
                       ;; TEST-REFUSE-CONNECTION-DRAINS, which establishes
                       ;; the precondition this path cannot.
                       (multiple-value-bind (status headers body)
-                          (request-expecting-refusal)
+                          (test-http-request :get "/" :if-incomplete nil)
                         (check "refused connection gets 503" status 503)
                         (check "refusal carries Retry-After"
                                (cdr (assoc "retry-after" headers
@@ -6275,7 +6214,9 @@
                     (check "control: the one slot is taken" (not (null holder)) t)
                     (when holder
                       (let ((refused (loop repeat 50
-                                           count (eql (values (request-expecting-refusal))
+                                           count (eql (values (test-http-request
+                                                               :get "/"
+                                                               :if-incomplete nil))
                                                       503))))
                         (check "control: fifty connections were refused" refused 50))
                       (let ((k nil) (deadline (+ (get-universal-time) 6)))
@@ -6327,14 +6268,14 @@
                   (progn
                     (setf web-skeleton::*descriptor-limit* 1)
                     (multiple-value-bind (status headers body)
-                        (request-expecting-refusal)
+                        (test-http-request :get "/" :if-incomplete nil)
                       (check "near the limit, a new connection gets 503" status 503)
                       (check "with Retry-After"
                              (cdr (assoc "retry-after" headers :test #'string-equal))
                              "2")
                       (check "and the refusal's body"
                              (and body (search "connection limit" body) t) t))
-                    (request-expecting-refusal))
+                    (test-http-request :get "/" :if-incomplete nil))
                (setf web-skeleton::*descriptor-limit* recorded))
              (check "control: at the real limit the next one is served"
                     (nth-value 0 (test-http-request :get "/"))
@@ -11070,6 +11011,77 @@
       (check "census e2e: outbound returns to 0"
              (census-await :outbound 0) 0))))
 
+(defun test-harness-parse-test-response-keywords ()
+  "PARSE-TEST-RESPONSE's HEAD-ONLY stops at the end of the header block, at
+   once on a connection that stays open, and leaves the body on the stream.
+   Its IF-INCOMPLETE NIL answers NILs where a response is cut short before a
+   complete header block, which by default signals."
+  (format t "~%Harness: PARSE-TEST-RESPONSE's HEAD-ONLY and IF-INCOMPLETE~%")
+  (let ((crlf (coerce '(#\Return #\Linefeed) 'string)))
+    (flet ((pair-with (text &key close)
+             ;; (values READING-STREAM WRITING-SOCKET READING-SOCKET)
+             (multiple-value-bind (server client) (%loopback-pair)
+               (let ((out (sb-bsd-sockets:socket-make-stream
+                           client :output t :element-type '(unsigned-byte 8))))
+                 (write-sequence (sb-ext:string-to-octets
+                                  text :external-format :latin-1)
+                                 out)
+                 (force-output out)
+                 (when close
+                   (sb-bsd-sockets:socket-close client))
+                 (values (sb-bsd-sockets:socket-make-stream
+                          server :input t :element-type '(unsigned-byte 8))
+                         client server)))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A: 1~a~aBODY" crlf crlf crlf))
+        (unwind-protect
+             (let* ((started (get-internal-real-time))
+                    (answer (attempt
+                             (multiple-value-bind (status headers body)
+                                 (%parse-head in :if-incomplete :error)
+                               (list status
+                                     (cdr (assoc "x-a" headers :test #'string-equal))
+                                     body))))
+                    (seconds (/ (- (get-internal-real-time) started)
+                                internal-time-units-per-second))
+                    ;; Bounded: a reader that read past the head has taken
+                    ;; the body already, and an unbounded read would wait
+                    ;; on a connection that stays open.
+                    (rest (sb-ext:octets-to-string
+                           (read-until-bounded in
+                                               :until (lambda (bytes fill)
+                                                        (declare (ignore bytes))
+                                                        (>= fill 4))
+                                               :seconds 2)
+                           :external-format :latin-1)))
+               (check "parse-test-response :head-only: the head, at once, on a connection that stays open"
+                      (list answer (< seconds 2))
+                      '((200 "1" nil) t))
+               (check "parse-test-response :head-only: and the body is left on the stream"
+                      rest "BODY"))
+          (ignore-errors (sb-bsd-sockets:socket-close client))
+          (ignore-errors (sb-bsd-sockets:socket-close server))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A" crlf) :close t)
+        (declare (ignore client))
+        (unwind-protect
+             (check "parse-test-response :if-incomplete nil: NILs for a response cut short"
+                    (attempt (multiple-value-list
+                              (%parse-response in :if-incomplete nil)))
+                    '(nil nil nil))
+          (ignore-errors (sb-bsd-sockets:socket-close server))))
+      (multiple-value-bind (in client server)
+          (pair-with (format nil "HTTP/1.1 200 OK~aX-A" crlf) :close t)
+        (declare (ignore client))
+        (unwind-protect
+             (check "parse-test-response: by default, a response cut short signals"
+                    (let ((answer (attempt (%parse-response in))))
+                      (and (stringp answer)
+                           (not (null (search "peer closed before a complete response"
+                                              answer)))))
+                    t)
+          (ignore-errors (sb-bsd-sockets:socket-close server)))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The runner's own catch
 ;;;
@@ -11219,6 +11231,7 @@
   (run-tests
     (test-harness-make-test-request)
     (test-harness-make-test-ws-frame)
+    (test-harness-parse-test-response-keywords)
     (test-runner-an-escape-is-its-tests-failure)
     ;; End-to-end tests (~1-2s each due to server teardown)
     (test-harness-basic-get)

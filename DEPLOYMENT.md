@@ -2678,7 +2678,9 @@ Every read `test-http-request` performs goes through a deadline
 (`*test-read-timeout*`, 10 seconds, rebindable with a plain `let` since it
 is read on the calling thread). A test that times out raises immediately,
 naming the deadline, the byte count, and the first 200 bytes that did
-arrive.
+arrive. For a request the server is meant to refuse, `:if-incomplete nil`
+has `test-http-request` answer `(values nil nil nil)` where no complete
+response arrives, rather than raise.
 
 For reads of your own — anything that talks to a handler over a raw
 socket — `read-until-bounded` is exported:
