@@ -5128,29 +5128,6 @@
                                      (= (aref buf (- fill 1)) 10))))
    :external-format :latin-1))
 
-(defun %reset-socket (socket)
-  "Close SOCKET with a reset rather than a FIN.
-
-   SO_LINGER on with a zero timeout makes close(2) drop anything unsent and
-   send RST, which is how a client looks when it crashes or its network drops
-   it. Signals if the option does not take: a close that quietly sent a FIN
-   instead would pass any test built on this, whether the server handled a
-   reset or not."
-  (let ((fd (sb-bsd-sockets:socket-file-descriptor socket)))
-    (sb-alien:with-alien ((linger (array sb-alien:int 2)))
-      (setf (sb-alien:deref linger 0) 1
-            (sb-alien:deref linger 1) 0)
-      (unless (zerop (sb-alien:alien-funcall
-                      (sb-alien:extern-alien
-                       "setsockopt"
-                       (function sb-alien:int sb-alien:int sb-alien:int
-                                 sb-alien:int sb-alien:system-area-pointer
-                                 sb-alien:unsigned))
-                      fd web-skeleton::+sol-socket+ +so-linger+
-                      (sb-alien:alien-sap linger) 8))
-        (error "setsockopt SO_LINGER failed on fd ~d" fd)))
-    (sb-bsd-sockets:socket-close socket)))
-
 (defun %ws-client-frame (opcode payload &key (fin t))
   "A client-to-server frame: masked, as RFC 6455 requires of a client.
    PAYLOAD is under 126 bytes, which is all these tests send."
