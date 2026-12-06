@@ -1685,10 +1685,12 @@
                       (cons "base64 round-trips" #'prop-base64-roundtrip)
                       (cons "base64 accepts only canonical" #'prop-base64-canonical-only)))
     (dolist (seed *fuzz-seeds*)
-      (let ((*random-state* (sb-ext:seed-random-state seed)))
-        (check (format nil "~a (seed ~a)" (car spec) seed)
-               (funcall (cdr spec) seed)
-               nil))))
-  (test-transport-parity)
+      (let ((name (format nil "~a (seed ~a)" (car spec) seed)))
+        (call-test name
+                   (lambda ()
+                     (let ((*random-state* (sb-ext:seed-random-state seed)))
+                       (check name (funcall (cdr spec) seed) nil)))))))
+  (run-tests
+    (test-transport-parity))
   (report-suite "properties")
   (zerop *tests-failed*))

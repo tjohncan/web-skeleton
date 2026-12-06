@@ -359,14 +359,21 @@
 ;;; HTTP client for end-to-end tests
 ;;; ---------------------------------------------------------------------------
 
-(defun test-http-request (method path &key headers body)
+(defun test-http-request (method path &key headers body (if-incomplete :error))
   "Make a real HTTP request to the live test server on *TEST-PORT*.
    Returns (values STATUS HEADERS BODY-STRING).
    METHOD is a keyword (:GET, :POST, :PUT, ...). PATH is the request path
    (with optional query string). HEADERS is an alist of (name . value);
    Host and Connection: close are filled in automatically unless the
    caller provides them. BODY is a string, byte vector, or NIL; the
-   Content-Length header is appended when BODY is non-nil."
+   Content-Length header is appended when BODY is non-nil.
+
+   The response is read to the end of the stream, within
+   *TEST-READ-TIMEOUT*. Where its status line and headers do not arrive
+   whole, this signals. IF-INCOMPLETE NIL, for a request the server is
+   meant to refuse, answers (values NIL NIL NIL) there instead. A head
+   that arrives whole is answered as it came, even when its body is cut
+   short."
   (unless *test-port*
     (error "test-http-request: must be called inside WITH-TEST-SERVER"))
   (let ((socket (connect-to-test-server)))
@@ -399,34 +406,52 @@
                                   body-bytes)))
              (write-sequence request-bytes stream)
              (force-output stream)
-             (parse-test-response stream)))
+             (parse-test-response stream :if-incomplete if-incomplete)))
       (ignore-errors (sb-bsd-sockets:socket-close socket)))))
 
-(defun parse-test-response (stream)
-  "Drain a complete HTTP response from STREAM and return
+(defun parse-test-response (stream &key head-only (if-incomplete :error))
+  "Read an HTTP response from STREAM, to the end of the stream or, with
+   HEAD-ONLY, through its header block, and return
    (values STATUS HEADERS BODY-STRING). BODY-STRING is NIL when empty.
 
-   Reads to the end of the stream, bounded by *TEST-READ-TIMEOUT*.
-   End-of-stream is the right framing here because TEST-HTTP-REQUEST sends
-   Connection: close unless the caller overrides it — a caller who does
-   override it wants READ-UNTIL-BOUNDED with an :UNTIL predicate instead,
-   because a kept-alive response never reaches EOF and this will spend the
-   whole deadline discovering that."
-  (multiple-value-bind (buf reason) (read-until-bounded stream)
+   Reading is bounded by *TEST-READ-TIMEOUT*. End-of-stream is the right
+   framing here because TEST-HTTP-REQUEST sends Connection: close unless
+   the caller overrides it. A caller who does override it wants HEAD-ONLY,
+   or READ-UNTIL-BOUNDED with an :UNTIL predicate of its own, because a
+   kept-alive response never reaches EOF and this will spend the whole
+   deadline discovering that.
+
+   HEAD-ONLY true stops reading at the blank line that ends the header
+   block, for a response on a connection that stays open: BODY-STRING is
+   NIL, and the body is left on the stream.
+
+   IF-INCOMPLETE says what happens when the stream ends, fails or runs out
+   of time before a complete header block. :ERROR, the default, signals.
+   NIL answers (values NIL NIL NIL), for a test that expects a request to
+   be refused or cut short and checks for that. A complete header block is
+   answered as it came, even when the body after it is cut short."
+  (multiple-value-bind (buf reason)
+      (read-until-bounded
+       stream
+       :until (when head-only
+                (lambda (b fill) (web-skeleton::scan-crlf-crlf b 0 fill))))
     (let* ((end (fill-pointer buf))
            (header-end (web-skeleton::scan-crlf-crlf buf 0 end)))
       (unless header-end
-        (error "test harness: ~a after ~d byte~:p~@[ — got: ~s~]"
-               (ecase reason
-                 (:deadline (format nil "no complete response within ~as"
-                                    *test-read-timeout*))
-                 (:eof      "peer closed before a complete response")
-                 (:error    "read failed before a complete response")
-                 (:satisfied "predicate satisfied before a complete response"))
-               end
-               (when (plusp end)
-                 (sb-ext:octets-to-string
-                  (subseq buf 0 (min end 200)) :external-format :latin-1))))
+        (ecase if-incomplete
+          ((nil) (return-from parse-test-response (values nil nil nil)))
+          (:error
+           (error "test harness: ~a after ~d byte~:p~@[ — got: ~s~]"
+                  (ecase reason
+                    (:deadline (format nil "no complete response within ~as"
+                                       *test-read-timeout*))
+                    (:eof      "peer closed before a complete response")
+                    (:error    "read failed before a complete response")
+                    (:satisfied "predicate satisfied before a complete response"))
+                  end
+                  (when (plusp end)
+                    (sb-ext:octets-to-string
+                     (subseq buf 0 (min end 200)) :external-format :latin-1))))))
       (let* ((status (web-skeleton::parse-response-status buf 0 end))
              (first-crlf (web-skeleton::scan-crlf buf 0 header-end))
              (headers (when first-crlf
