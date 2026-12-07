@@ -5600,6 +5600,204 @@
                  (ignore-errors (sb-bsd-sockets:socket-close sock))))))
       (setf web-skeleton:*linger-timeout* saved))))
 
+(defun test-ws-a-shutdown-close-lingers-for-a-client-still-sending-e2e ()
+  "The close frame a shutdown's drain sends a WebSocket, a 1001, lingers
+   as any other server close does: a client still sending when the server
+   stops goes on sending without error, reads the 1001 and then the end of
+   the stream rather than a reset, and the drain waits for it to close. A
+   client that never closes is closed once *LINGER-TIMEOUT* has passed,
+   and the drain ends then, well inside *DRAIN-TIMEOUT*.
+
+   Closed at once behind the 1001 instead, the connection is reset by the
+   first of what the client goes on sending, and a client that takes a
+   failed send for the end of the connection never reads the code saying
+   the server is going away.
+
+   A client that resets its connection during the linger is closed as
+   gone, as the event loop closes one, and another client on the same
+   worker, still sending, lingers on: its sends succeed and it reads the
+   1001 and then the end of the stream. Raised out of the drain instead,
+   the reset crashes the worker, whose crash closes every other
+   connection on it at once.
+
+   The drain looks for an overdue linger once a second, as the event
+   loop's idle sweep does: the clock moves in whole seconds, and each look
+   walks every connection the worker holds.
+
+   Started by hand rather than through WITH-TEST-SERVER, since the stop is
+   what is under test. The clients send what they send after the 1001 has
+   gone, as clients that have not read it yet would; *LINGER-TIMEOUT* is
+   30 for them, so that only a FIN or a reset can end a linger, and 1 for
+   the client that never closes."
+  (format t "~%WebSocket: a shutdown's close lingers for a client still sending~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (saved-linger web-skeleton:*linger-timeout*))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 5
+          *worker-wake-interval* 0.05)
+    (flet ((serve ()
+             ;; A thread running a WebSocket server, and its port.
+             (let* ((up (sb-thread:make-semaphore))
+                    (bound nil)
+                    (thread (sb-thread:make-thread
+                             (lambda ()
+                               (start-server
+                                :host #(127 0 0 1) :port 0 :workers 1
+                                :on-listen (lambda (p)
+                                             (setf bound p)
+                                             (sb-thread:signal-semaphore up))
+                                :handler (lambda (req) (declare (ignore req)) :upgrade)
+                                :ws-handler (lambda (conn frame)
+                                              (declare (ignore conn frame))
+                                              nil)))
+                             :name "ws-shutdown-server")))
+               (values thread
+                       (and (sb-thread:wait-on-semaphore up :timeout 10) bound))))
+           (connect (port)
+             (let ((socket (make-instance 'sb-bsd-sockets:inet-socket
+                                          :type :stream :protocol :tcp)))
+               (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+               (let ((stream (sb-bsd-sockets:socket-make-stream
+                              socket :input t :output t
+                                     :element-type '(unsigned-byte 8))))
+                 (%ws-client-upgrade stream)
+                 (values socket stream))))
+           (close-frame (stream)
+             (coerce (read-until-bounded stream :seconds 3
+                                                :until (lambda (b fill)
+                                                         (declare (ignore b))
+                                                         (>= fill 4)))
+                     'list))
+           (ended-within (thread seconds)
+             (handler-case (progn (sb-thread:join-thread thread :timeout seconds) t)
+               (error () nil))))
+      (unwind-protect
+           (progn
+             ;; A client still sending.
+             (setf web-skeleton:*linger-timeout* 30)
+             (multiple-value-bind (server port) (serve)
+               (multiple-value-bind (socket stream) (connect port)
+                 (unwind-protect
+                      (let ((chunk (make-array 65536 :element-type '(unsigned-byte 8)
+                                                     :initial-element 0))
+                            (sent 0))
+                        (setf web-skeleton::*shutdown* t)
+                        ;; The 1001 gone out, then a megabyte sent after it.
+                        (sleep 0.3)
+                        (handler-case
+                            (dotimes (i 16)
+                              (write-sequence chunk stream)
+                              (force-output stream)
+                              (incf sent))
+                          (error () nil))
+                        (let ((frame (close-frame stream)))
+                          (multiple-value-bind (more reason)
+                              (read-until-bounded stream :seconds 3)
+                            (check "shutdown close lingers: the client's sends succeed, it reads the 1001 and then the end of the stream, and the drain waits for it"
+                                   (list sent frame (list (length more) reason)
+                                         (sb-thread:thread-alive-p server))
+                                   '(16 (#x88 2 3 #xE9) (0 :eof) t))))
+                        (ignore-errors (close stream))
+                        (ignore-errors (sb-bsd-sockets:socket-close socket))
+                        (check "shutdown close lingers: and the drain ends once the client has closed"
+                               (ended-within server 3)
+                               t))
+                   (ignore-errors (close stream))
+                   (ignore-errors (sb-bsd-sockets:socket-close socket)))))
+             ;; A client that never closes. The drain's looks for an overdue
+             ;; linger are recorded, by the second each was made in.
+             (setf web-skeleton:*linger-timeout* 1
+                   web-skeleton::*shutdown* nil)
+             (let ((looked nil))
+               (sb-int:encapsulate 'web-skeleton::close-overdue-lingers 'looked
+                                   (lambda (real epoll-fd now)
+                                     (push now looked)
+                                     (funcall real epoll-fd now)))
+               (unwind-protect
+                    (multiple-value-bind (server port) (serve)
+                      (multiple-value-bind (socket stream) (connect port)
+                        (unwind-protect
+                             (let ((asked (get-internal-real-time)))
+                               (setf web-skeleton::*shutdown* t)
+                               (let ((frame (close-frame stream))
+                                     (ended (ended-within server 4.5)))
+                                 (multiple-value-bind (more reason)
+                                     (read-until-bounded stream :seconds 1)
+                                   (check "shutdown close lingers: a client that never closes is closed once the linger has passed, well inside the drain's time"
+                                          (list frame (list (length more) reason) ended
+                                                (< (- (get-internal-real-time) asked)
+                                                   (* 3.5 internal-time-units-per-second)))
+                                          '((#x88 2 3 #xE9) (0 :eof) t t)))))
+                          (ignore-errors (close stream))
+                          (ignore-errors (sb-bsd-sockets:socket-close socket)))))
+                 (sb-int:unencapsulate 'web-skeleton::close-overdue-lingers 'looked))
+               (check "shutdown close lingers: the drain looks for an overdue linger once a second, not after every batch"
+                      (and looked
+                           (= (length looked)
+                              (length (remove-duplicates looked))))
+                      t))
+             ;; Two clients still sending, one resetting during the linger.
+             (setf web-skeleton:*linger-timeout* 30
+                   web-skeleton::*shutdown* nil)
+             (let ((saved-stream web-skeleton::*log-stream*)
+                   (log (make-string-output-stream)))
+               (setf web-skeleton::*log-stream* log)
+               (unwind-protect
+                    (multiple-value-bind (server port) (serve)
+                      (multiple-value-bind (socket-a stream-a) (connect port)
+                        (multiple-value-bind (socket-b stream-b) (connect port)
+                          (unwind-protect
+                               (let ((chunk (make-array 65536
+                                                        :element-type '(unsigned-byte 8)
+                                                        :initial-element 0))
+                                     (sent 0))
+                                 (setf web-skeleton::*shutdown* t)
+                                 ;; Both 1001s gone out, A sends after its own
+                                 ;; and resets, and the drain has its reset.
+                                 (sleep 0.3)
+                                 (handler-case
+                                     (progn (write-sequence chunk stream-a)
+                                            (force-output stream-a))
+                                   (error () nil))
+                                 (%reset-socket socket-a)
+                                 (sleep 0.3)
+                                 (handler-case
+                                     (dotimes (i 16)
+                                       (write-sequence chunk stream-b)
+                                       (force-output stream-b)
+                                       (incf sent))
+                                   (error () nil))
+                                 (let ((frame (close-frame stream-b)))
+                                   (multiple-value-bind (more reason)
+                                       (read-until-bounded stream-b :seconds 3)
+                                     (check "shutdown close lingers: a client that resets is closed as gone, and another goes on sending, reads the 1001 and then the end of the stream"
+                                            (list sent frame (list (length more) reason)
+                                                  (sb-thread:thread-alive-p server))
+                                            '(16 (#x88 2 3 #xE9) (0 :eof) t))))
+                                 (ignore-errors (close stream-b))
+                                 (ignore-errors (sb-bsd-sockets:socket-close socket-b))
+                                 (check "shutdown close lingers: and the drain ends once that one has closed"
+                                        (ended-within server 3)
+                                        t))
+                            (ignore-errors (close stream-a))
+                            (ignore-errors (sb-bsd-sockets:socket-close socket-a))
+                            (ignore-errors (close stream-b))
+                            (ignore-errors (sb-bsd-sockets:socket-close socket-b))))))
+                 (setf web-skeleton::*shutdown* t
+                       web-skeleton::*log-stream* saved-stream))
+               (check "shutdown close lingers: no worker crashed on the reset"
+                      (search "crashed" (get-output-stream-string log))
+                      nil)))
+        (setf web-skeleton::*shutdown* t)
+        (setf web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll
+              web-skeleton:*linger-timeout* saved-linger)))))
+
 (defun test-ws-backlog-full-is-logged-through-the-throttle ()
   "A WebSocket closed because a reply met *MAX-WRITE-BACKLOG* is logged
    through LOG-THROTTLED, under a kind of its own, as the lines for a bad
@@ -6685,6 +6883,7 @@
     (test-ws-close)
     (test-ws-close-from-a-handler-e2e)
     (test-ws-server-close-lingers-for-a-client-still-sending-e2e)
+    (test-ws-a-shutdown-close-lingers-for-a-client-still-sending-e2e)
     (test-ws-backlog-full-is-logged-through-the-throttle)
     (test-ws-largest-frame-fills-the-read-buffer-and-is-delivered)
     (test-ws-message-deadline-e2e)

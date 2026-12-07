@@ -420,10 +420,11 @@
    time alone: the bytes are the client's to send, so draining them costs
    what receiving them would have.
 
-   Not at shutdown. The drain closes a connection once what it was owed
-   has gone out, the 1001 it sends each WebSocket included, and waits on
-   no client for the rest: see DRAIN-PENDING-WRITES. A client in the
-   middle of a send when the server stops can meet a reset there.")
+   At shutdown too. The drain lets a linger end, the one after the 1001
+   it sends each WebSocket included, so a client in the middle of a send
+   when the server stops reads the close and then a FIN: see
+   DRAIN-PENDING-WRITES. A client that never closes holds the drain for
+   this long, within *DRAIN-TIMEOUT*.")
 
 (defparameter *ws-idle-timeout* 86400
   "Seconds before an inactive WebSocket connection is closed. 0 to disable.
@@ -1477,7 +1478,8 @@
    :LINGERING is a state of its own so no worker waits: HANDLE-CLIENT-READ
    discards on each readable event and closes at the client's FIN, and
    the idle sweep closes what outlives *LINGER-TIMEOUT*, measured from
-   here — the bytes discarded do not extend it."
+   here — the bytes discarded do not extend it. During a shutdown's drain,
+   DRAIN-PENDING-WRITES does both."
   (unless (zerop (%shutdown (connection-fd conn) +shut-wr+))
     ;; The peer is already gone, or the socket is: nothing to linger for.
     (close-connection conn epoll-fd)
@@ -1631,14 +1633,14 @@
              ;; reads a truncated chunked body, which is exactly what
              ;; happened, and a terminator would claim a complete response
              ;; the app never finished sending. The app hears :SHUTDOWN.
-             ;;
-             ;; A lingering close is cut short the same way. What that
-             ;; connection was owed has gone out, and the linger is a wait
-             ;; for its client to finish sending, which a server that is
-             ;; stopping does not make.
-             ((:read-http :read-body :sending-100-continue :awaiting :streaming
-               :lingering)
+             ((:read-http :read-body :sending-100-continue :awaiting :streaming)
               (close-connection conn epoll-fd :shutdown))
+             ;; A lingering close is let end. What the connection was owed
+             ;; has gone out, and its client, perhaps still sending, is to
+             ;; read it and then a FIN, not a reset: DRAIN-PENDING-WRITES
+             ;; reads and discards for it, and closes it at the client's
+             ;; FIN or once *LINGER-TIMEOUT* has passed.
+             (:lingering)
              (:websocket
               ;; Must not clobber an in-flight write. The race:
               ;; ping-ws-connections queued a 2-byte ping whose
@@ -1698,8 +1700,9 @@
     (drain-pending-writes epoll-fd event-buf #'wind-down)))
 
 (defun drain-pending-writes (epoll-fd event-buf wind-down)
-  "Phase 2 of DRAIN-CONNECTIONS: flush what phase 1 let finish, until the
-   table is empty or *DRAIN-TIMEOUT* runs out.
+  "Phase 2 of DRAIN-CONNECTIONS: flush what phase 1 let finish, and let a
+   lingering close end, until the table is empty or *DRAIN-TIMEOUT* runs
+   out.
 
    A write that completes can move a connection on rather than close it:
    a 101 becomes :WEBSOCKET, which clears the close-after mark the drain
@@ -1708,10 +1711,16 @@
    1001 like every other, rather than sitting until the deadline.
 
    One that lands in :LINGERING, its response or its close frame gone
-   out, is closed there and then. Only writes are dispatched here, so
-   nothing would read and discard what its client still sends, and the
-   drain does not wait on a client for that."
-  (let ((deadline (+ (monotonic-seconds) *drain-timeout*)))
+   out, lingers here as it would anywhere else: what its client still
+   sends is read and discarded, through HANDLE-CLIENT-READ as in the event
+   loop, and it is closed at the client's FIN or reset, or by
+   CLOSE-OVERDUE-LINGERS once *LINGER-TIMEOUT* has passed. So the 1001
+   a WebSocket's client is sent at a stop is followed by a FIN, and not by
+   a reset, even while the client is still sending. A client that never
+   closes holds the drain for *LINGER-TIMEOUT*."
+  (let ((deadline (+ (monotonic-seconds) *drain-timeout*))
+        ;; The second CLOSE-OVERDUE-LINGERS last looked in.
+        (lingers-looked -1))
     (loop
       (when (zerop (hash-table-count *connections*))
         (log-info "all connections drained")
@@ -1727,6 +1736,21 @@
                         (conn (lookup-connection fd)))
                    (when conn
                      (cond
+                       ;; Read before hearing a hang-up, as the event loop
+                       ;; does, so that bytes arriving with the client's
+                       ;; FIN are read and not reset by the close. Read
+                       ;; through HANDLE-CLIENT-READ, as the event loop
+                       ;; reads, whose catch takes a client's reset for the
+                       ;; client gone and closes its connection: raised out
+                       ;; of the drain instead, it would end the worker's
+                       ;; drain, and every other connection on it with it.
+                       ((eq (connection-state conn) :lingering)
+                        (when (logtest flags +epollin+)
+                          (handle-client-read conn epoll-fd nil nil))
+                        (when (and (eq (lookup-connection fd) conn)
+                                   (or (logtest flags +epollerr+)
+                                       (logtest flags +epollhup+)))
+                          (close-connection conn epoll-fd)))
                        ((or (logtest flags +epollerr+)
                             (logtest flags +epollhup+))
                         (close-connection conn epoll-fd))
@@ -1737,8 +1761,29 @@
                                            '(:read-http :read-body
                                              :sending-100-continue
                                              :awaiting :streaming
-                                             :websocket :lingering)))
-                          (funcall wind-down conn)))))))))))
+                                             :websocket)))
+                          (funcall wind-down conn))))))))
+      ;; Once a second, as the event loop's idle sweep looks: the clock
+      ;; moves in whole seconds, so a look within the same one finds
+      ;; nothing new, and it walks every connection the worker holds.
+      (let ((now (monotonic-seconds)))
+        (unless (= now lingers-looked)
+          (setf lingers-looked now)
+          (close-overdue-lingers epoll-fd now))))))
+
+(defun close-overdue-lingers (epoll-fd now)
+  "Close each :LINGERING connection whose *LINGER-TIMEOUT* has passed at
+   NOW, judged as SWEEP-IDLE-CONNECTIONS judges it: for the drain, which
+   lets a linger end and runs no sweep."
+  (let ((due nil))
+    (maphash (lambda (fd conn)
+               (declare (ignore fd))
+               (when (and (eq (connection-state conn) :lingering)
+                          (eq (inbound-overdue conn now) :idle))
+                 (push conn due)))
+             *connections*)
+    (dolist (conn due)
+      (close-connection conn epoll-fd :idle))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Handle readable event on a client fd
