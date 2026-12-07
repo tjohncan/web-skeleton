@@ -1715,15 +1715,18 @@ bad WebSocket frame and a refused connection are each a kind.
 
 An error that escapes a handler is logged the same way, a kind to each
 condition type, so a flood of one error leaves the first of another to
-show. A handler that raises on what a client sends is a handler a
-client can make raise as often as it likes. Every such request is still
-answered 500 and counted in the census. The log shows the first of the
-minute, and what the same condition type raises later in it, in another
-place or with another message, is counted and not shown: errors
-signalled with `(error "...")` are all one type. The count names the
-type, as `handler-error (simple-error): 4 more lines held back in the
-last 60 seconds`. While developing, when the same error raised again is
-the line you are looking for:
+show. An error signalled with a format string, `(error "user ~a not
+found" id)` say, is a `simple-error` whatever the string, so its kind is
+the string as well, and an error raised in one place does not hide one
+raised in another. A handler that raises on what a client sends is a
+handler a client can make raise as often as it likes, and a string can
+be built from what it sent, so a worker keeps eight strings of a type
+at most in a minute, and the lines of any more count under the type
+alone. Every such request is still answered 500 and counted in the
+census. The count names the kind, as `handler-error (simple-error user
+~a not found): 4 more lines held back in the last 60 seconds`. While
+developing, when the same error raised again is the line you are
+looking for:
 
 ```lisp
 (setf *throttle-handler-errors* nil)   ; log every one

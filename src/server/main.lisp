@@ -2134,9 +2134,10 @@
 
 (defparameter *throttle-handler-errors* t
   "Whether the line logged for an error that escapes a handler goes
-   through LOG-THROTTLED: the first of a condition type logged at once,
-   and after it at most one a minute on each worker, with a count of the
-   ones held back. NIL logs every one.
+   through LOG-THROTTLED: the first of a condition type, or of a format
+   control for an error signalled with one, logged at once, and after it
+   at most one a minute on each worker, with a count of the ones held
+   back (HANDLER-ERROR-KIND). NIL logs every one.
 
    On, because a handler that raises on what a client sends is a handler
    a client can make raise at will, one line a request, each of them
@@ -2146,18 +2147,56 @@
    Off suits development, where the same error raised again ten seconds
    after a change is the line being looked for.")
 
+(defconstant +handler-error-controls+ 8
+  "How many format controls of one condition type a worker throttles apart
+   in a minute: see HANDLER-ERROR-KIND.")
+
+(defun handler-error-kind (kind condition)
+  "The throttle kind LOG-HANDLER-ERROR logs CONDITION under: KIND and the
+   condition's type, and for a SIMPLE-CONDITION whose format control is a
+   string, the control too, cut to its first 60 characters. A copy of it:
+   the table keeps the kind as a key, and the application may change its
+   own string afterwards, a buffer it reuses say, which would leave the
+   entry where no lookup finds it, its count logged every second.
+
+   Errors signalled with a format string, (error \"user ~a not found\" id)
+   say, are all SIMPLE-ERROR, so by its type alone an error raised in one
+   place would hide one raised in another for as long as it recurred. The
+   control is the call site's: the same literal at every raise, however
+   the message it formats varies. It can also be a string built from what
+   a client sent, (error message) say, which a client could vary at will,
+   so a worker keeps at most +HANDLER-ERROR-CONTROLS+ controls of a type
+   in its table, those with a line in the last minute, and a further one
+   throttles under the type alone."
+  (let ((type (type-of condition))
+        (control (and (typep condition 'simple-condition)
+                      (simple-condition-format-control condition)))
+        (table *log-throttle*))
+    (if (not (and (stringp control) table))
+        (list kind type)
+        (let ((own (list kind type
+                         (subseq control 0 (min 60 (length control))))))
+          (if (or (nth-value 1 (gethash own table))
+                  (< (loop for key being the hash-keys of table
+                           count (and (consp key)
+                                      (cddr key)
+                                      (eq (first key) kind)
+                                      (equal (second key) type)))
+                     +handler-error-controls+))
+              own
+              (list kind type))))))
+
 (defun log-handler-error (kind condition format-string &rest args)
   "Log CONDITION, which escaped application code, at WARN.
 
-   Throttled by KIND and the condition's type together, so that a flood of
+   Throttled by KIND and the condition's type together, and by its format
+   control for a SIMPLE-CONDITION (HANDLER-ERROR-KIND), so that a flood of
    one error leaves the first of another to be logged: a client that can
    make a handler raise chooses how often, and should not get to choose
-   what else the log shows. By its type and not its text, because the
-   text can be the client's to vary, and a table keyed by it would grow
-   as a client pleased. Errors signalled with a bare format string are all
-   SIMPLE-ERROR, and throttle as one."
+   what else the log shows. Not by its text, which can be the client's to
+   vary, and a table keyed by it would grow as a client pleased."
   (if *throttle-handler-errors*
-      (apply #'log-throttled :warn (list kind (type-of condition))
+      (apply #'log-throttled :warn (handler-error-kind kind condition)
              format-string args)
       (apply #'log-warn format-string args)))
 

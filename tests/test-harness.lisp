@@ -1550,7 +1550,7 @@
             web-skeleton:*throttle-handler-errors* saved-setting))
     (let* ((text (get-output-stream-string log))
            (line (search "[WARN] error fd" text))
-           (count (search "[WARN] handler-error (simple-error): 4 more lines held back in the last "
+           (count (search "[WARN] handler-error (simple-error the lookup failed): 4 more lines held back in the last "
                           text)))
       (check "control: five requests were answered 500, and the sixth 200"
              (reverse statuses) '(500 500 500 500 500 200))
@@ -1592,7 +1592,7 @@
             web-skeleton:*throttle-handler-errors* saved-setting))
     (let* ((text (get-output-stream-string log))
            (line (search "[WARN] error fd" text))
-           (count (search "[WARN] handler-error (simple-error): 2 more lines held back in the last "
+           (count (search "[WARN] handler-error (simple-error the lookup failed): 2 more lines held back in the last "
                           text)))
       (check "stopping: control, three requests answered 500 and one line logged"
              (list (reverse statuses)

@@ -3974,7 +3974,7 @@
                  (mapcar (lambda (line)
                            (subseq line 0 (search " in the last" line)))
                          (lines-saying "handler-error (" text))
-                 '("handler-error (simple-error): 3 more lines held back"))
+                 '("handler-error (simple-error the ~a failed): 3 more lines held back"))
           (check "by type: the other, which held none back, has no count"
                  (lines-saying "simple-type-error" text) nil)
           (check "by type: and both log their next line in full"
@@ -3987,6 +3987,100 @@
                (length (lines-saying "[WARN] error fd 2"
                                      (get-output-stream-string log)))
                3)))))
+
+(defun test-handler-errors-are-throttled-by-format-control ()
+  "LOG-HANDLER-ERROR throttles an error signalled with a format string by
+   that string as well as by its type, so that an error raised often in
+   one place does not keep one raised rarely in another out of the log.
+   Both are SIMPLE-ERROR, and by type alone the rare one shows only as one
+   more in the frequent one's count, for as long as that recurs.
+
+   A format string built from what a client sent could vary at will, so a
+   worker keeps eight strings of a type at most, those with a line in the
+   last minute, and the lines of any more throttle under the type alone:
+   twenty strings log nine first lines, not twenty. A condition that is
+   not a SIMPLE-CONDITION is still throttled by its type alone.
+
+   The count names the format string as it was written, its case kept,
+   so that it can be searched for in the source. The table keeps a copy
+   of it: a string the application changes after the raise, a buffer it
+   reuses say, neither renames the count nor leaves its entry in the
+   table, to be counted again every second.
+
+   Driven directly, under a table as a worker binds one."
+  (format t "~%handler errors: throttled by format control~%")
+  (flet ((raised (control &rest args)
+           (handler-case (apply #'error control args)
+             (error (e) e)))
+         (lines-saying (what text)
+           (loop with start = 0
+                 for at = (search what text :start2 start)
+                 while at
+                 collect (subseq text at (position #\Newline text :start at))
+                 do (setf start (1+ at)))))
+    (flet ((logged (conditions)
+             ;; What LOG-HANDLER-ERROR logs for CONDITIONS, in order, under a
+             ;; fresh table, with every kind's minute then ended.
+             (let ((log (make-string-output-stream)))
+               (let ((web-skeleton:*log-stream* log)
+                     (web-skeleton:*throttle-handler-errors* t)
+                     (web-skeleton::*log-throttle* (make-hash-table :test #'equal)))
+                 (loop for condition in conditions
+                       for fd from 0
+                       do (web-skeleton::log-handler-error
+                           :handler-error condition "error fd ~d: ~a" fd condition))
+                 (web-skeleton::flush-log-throttle
+                  (web-skeleton::monotonic-seconds) :all t))
+               (get-output-stream-string log))))
+      (let ((text (logged (append (loop repeat 5
+                                        collect (raised "the lookup for ~a failed" "a"))
+                                  (list (raised "the token ~a was refused" "b"))))))
+        (check "by control: a rare error logs beside a frequent one of the same type"
+               (lines-saying "[WARN] error fd" text)
+               '("[WARN] error fd 0: the lookup for a failed"
+                 "[WARN] error fd 5: the token b was refused"))
+        (check "by control: and the frequent one's count names its format string"
+               (mapcar (lambda (line) (subseq line 0 (search " in the last" line)))
+                       (lines-saying "handler-error (" text))
+               '("handler-error (simple-error the lookup for ~a failed): 4 more lines held back")))
+      (let ((text (logged (list (raised "User ~A not found" 1)
+                                (raised "User ~A not found" 2)))))
+        (check "by control: the count gives the format string as it was written"
+               (mapcar (lambda (line) (subseq line 0 (search " in the last" line)))
+                       (lines-saying "handler-error (" text))
+               '("handler-error (simple-error User ~A not found): 1 more line held back")))
+      (let ((buffer (copy-seq "the buffer said ~a"))
+            (log (make-string-output-stream))
+            (table (make-hash-table :test #'equal)))
+        (let ((web-skeleton:*log-stream* log)
+              (web-skeleton:*throttle-handler-errors* t)
+              (web-skeleton::*log-throttle* table))
+          (dotimes (i 2)
+            (let ((e (raised buffer i)))
+              (web-skeleton::log-handler-error
+               :handler-error e "error fd ~d: ~a" i e)))
+          ;; Changed after the raises, as a buffer the application reuses.
+          (replace buffer "THE BUFFER SAID ~a")
+          (web-skeleton::flush-log-throttle
+           (web-skeleton::monotonic-seconds) :all t))
+        (check "by control: a format string changed after the raise neither renames the count nor stays in the table"
+               (list (mapcar (lambda (line) (subseq line 0 (search " in the last" line)))
+                             (lines-saying "handler-error (" (get-output-stream-string log)))
+                     (hash-table-count table))
+               '(("handler-error (simple-error the buffer said ~a): 1 more line held back")
+                 0)))
+      (let ((text (logged (loop for i below 20
+                                collect (raised (format nil "built from what was sent, ~d" i))))))
+        (check "by control: twenty strings built at run time log eight, and one more for the type"
+               (list (length (lines-saying "[WARN] error fd" text))
+                     (mapcar (lambda (line) (subseq line 0 (search " in the last" line)))
+                             (lines-saying "handler-error (" text)))
+               '(9 ("handler-error (simple-error): 11 more lines held back"))))
+      (let ((text (logged (list (make-condition 'type-error :datum 1 :expected-type 'string)
+                                (make-condition 'type-error :datum 2 :expected-type 'list)))))
+        (check "by control: a condition that is not a simple one is throttled by its type alone"
+               (length (lines-saying "[WARN] error fd" text))
+               1)))))
 
 (defun test-flush-log-throttle-logs-a-count-and-forgets-the-kind ()
   "FLUSH-LOG-THROTTLE, which a worker calls once a second, ends the minute
@@ -6910,6 +7004,7 @@
     (test-accept-goes-on-past-a-connection-it-could-not-set-up)
     (test-set-up-failures-and-failed-accepts-are-throttled-apart)
     (test-handler-errors-are-throttled-by-condition-type)
+    (test-handler-errors-are-throttled-by-format-control)
     (test-flush-log-throttle-logs-a-count-and-forgets-the-kind)
     (test-flush-log-throttle-all-ends-every-kinds-minute)
     (test-monotonic-seconds-reads-high-and-apart-from-the-date)
