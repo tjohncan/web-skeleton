@@ -4823,6 +4823,432 @@
             *drain-timeout* saved-drain
             *worker-wake-interval* saved-poll))))
 
+(defun test-harness-a-stop-closes-an-idle-workers-listener-at-once ()
+  "A stop wakes every worker at once, so a worker idle in its event loop
+   closes its listener within moments of the stop, not when its
+   *WORKER-WAKE-INTERVAL* runs out: a connect made a tenth of a second
+   after the stop is refused. Left to wake on its own instead, the idle
+   worker's listener stays in the port's SO_REUSEPORT group, and the first
+   connection the kernel hands it is completed into its queue and then
+   reset as the drain closes it: in a handover, one connection lost for
+   each idle worker of the old server, with the new server beside it.
+
+   Three stops, each of a one-worker server left idle, with an interval of
+   half a second, so that the connect comes before the worker's first wake:
+   - SIGTERM: the handler the run installed, called as the signal would
+     call it, the handler being recorded by wrapping ENABLE-INTERRUPT;
+   - a later START-SERVER in the image, which the earlier run's worker
+     stops for;
+   - Ctrl-C: an interactive interrupt in the run's wait."
+  (format t "~%Harness: a stop closes an idle worker's listener at once~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (threads nil))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 1
+          *worker-wake-interval* 0.5)
+    (labels ((run (name)
+               ;; A thread running START-SERVER, and the port it listens
+               ;; on, once it does.
+               (let* ((up (sb-thread:make-semaphore))
+                      (bound nil)
+                      (thread (sb-thread:make-thread
+                               (lambda ()
+                                 (start-server
+                                  :host #(127 0 0 1) :port 0 :workers 1
+                                  :on-listen (lambda (p)
+                                               (setf bound p)
+                                               (sb-thread:signal-semaphore up))
+                                  :handler (lambda (req)
+                                             (declare (ignore req))
+                                             (make-text-response 200 name))))
+                               :name name)))
+                 (push thread threads)
+                 (values thread
+                         (and (sb-thread:wait-on-semaphore up :timeout 10)
+                              bound))))
+             (refused-after-stop-p (port stop)
+               ;; The worker idle, then STOP, then a connect a tenth of a
+               ;; second on.
+               (sleep 0.2)
+               (funcall stop)
+               (sleep 0.1)
+               (%connect-refused-p port))
+             (finish (thread)
+               (handler-case (progn (sb-thread:join-thread thread :timeout 10) t)
+                 (error () nil))))
+      (unwind-protect
+           (progn
+             ;; SIGTERM.
+             (let ((sigterm nil))
+               (sb-int:encapsulate 'sb-sys:enable-interrupt 'recorded
+                                   (lambda (real signal handler &rest more)
+                                     (when (and (eql signal sb-unix:sigterm)
+                                                (functionp handler)
+                                                (null sigterm))
+                                       (setf sigterm handler))
+                                     (apply real signal handler more)))
+               (multiple-value-bind (server port)
+                   (unwind-protect (run "stopped-by-sigterm")
+                     (sb-int:unencapsulate 'sb-sys:enable-interrupt 'recorded))
+                 (check "sigterm: an idle worker closes its listener at once"
+                        (list (functionp sigterm)
+                              (refused-after-stop-p
+                               port
+                               (lambda () (funcall sigterm sb-unix:sigterm nil nil)))
+                              (finish server))
+                        '(t t t))))
+             ;; A later START-SERVER.
+             (multiple-value-bind (earlier port) (run "earlier")
+               (let ((later nil))
+                 (check "a later run: the earlier run's idle worker closes its listener at once"
+                        (refused-after-stop-p port
+                                              (lambda () (setf later (run "later"))))
+                        t)
+                 (setf web-skeleton::*shutdown* t)
+                 (check "a later run: and both runs end"
+                        (list (finish later) (finish earlier))
+                        '(t t))
+                 (setf web-skeleton::*shutdown* nil)))
+             ;; Ctrl-C.
+             (multiple-value-bind (server port) (run "interrupted")
+               (check "ctrl-c: an idle worker closes its listener at once"
+                      (list (refused-after-stop-p
+                             port
+                             (lambda ()
+                               (sb-thread:interrupt-thread
+                                server
+                                (lambda () (error 'sb-sys:interactive-interrupt)))))
+                            (finish server))
+                      '(t t))))
+        (setf web-skeleton::*shutdown* t)
+        (dolist (thread threads)
+          (unless (finish thread)
+            (ignore-errors (sb-thread:terminate-thread thread))))
+        (setf web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll)))))
+
+(defun test-harness-a-saved-image-starts-without-the-stop-eventfd ()
+  "A process started from a saved image does not take the eventfd number
+   it was saved with for its own. FORGET-STOP-WAKE-FD is on SBCL's init
+   hooks, which such a process runs as it starts; called here as it would
+   call it, it leaves *STOP-WAKE-FD* NIL without closing what the number
+   names, and the next START-SERVER makes another eventfd. Taken for its
+   own instead, the number names whatever the started process opened in
+   its place, or nothing: each worker's epoll set refuses it, and a stop's
+   wake-up writes eight bytes into what it names.
+
+   Not on the save hooks, which SBCL runs before it refuses a save with
+   other threads running: a server running on would lose its eventfd. What
+   is on the save hooks only puts it at the head of the init hooks, ahead
+   of a hook an application pushed after loading the framework, which SBCL
+   would run first and which may start a server: called here, on a list
+   with such a hook ahead of it, it moves it to the head. That relies on
+   SBCL running the list from its head, which its manual leaves
+   unspecified, so the order SB-INT:CALL-HOOKS, the runner a started
+   image runs its init hooks with, gives two hooks is checked too.
+
+   The eventfd let go of here is this process's, and closed once the
+   server is done. Run before
+   TEST-HARNESS-A-STOP-CLOSES-AN-IDLE-WORKERS-LISTENER-AT-ONCE, whose stops
+   go through the eventfd made again here."
+  (format t "~%Harness: a saved image starts without the stop's eventfd~%")
+  (flet ((eventfd-p (fd)
+           ;; What FD names in this process, as /proc says.
+           (and fd
+                (equal (sb-unix:unix-readlink
+                        (format nil "/proc/self/fd/~d" fd))
+                       "anon_inode:[eventfd]"))))
+    (check "saved image: forgetting the eventfd is on the init hooks, not the save hooks"
+           (list (and (member 'web-skeleton::forget-stop-wake-fd
+                              sb-ext:*init-hooks*)
+                      t)
+                 (and (member 'web-skeleton::forget-stop-wake-fd
+                              sb-ext:*save-hooks*)
+                      t))
+           '(t nil))
+    (check "saved image: at the save, it is put ahead of a hook an application pushed later"
+           (list (and (member 'web-skeleton::forget-stop-wake-fd-first
+                              sb-ext:*save-hooks*)
+                      t)
+                 ;; Set and put back, not bound: SBCL makes it a global.
+                 (let ((saved sb-ext:*init-hooks*))
+                   (unwind-protect
+                        (progn
+                          (setf sb-ext:*init-hooks*
+                                (list 'an-application-hook
+                                      'web-skeleton::forget-stop-wake-fd))
+                          (web-skeleton::forget-stop-wake-fd-first)
+                          (copy-list sb-ext:*init-hooks*))
+                     (setf sb-ext:*init-hooks* saved))))
+           '(t (web-skeleton::forget-stop-wake-fd an-application-hook)))
+    (check "saved image: SBCL runs a list of hooks from its head"
+           (let ((ran nil))
+             (sb-int:call-hooks "an order check"
+                                (list (lambda () (push :head ran))
+                                      (lambda () (push :next ran))))
+             (reverse ran))
+           '(:head :next))
+    (let ((old (web-skeleton::ensure-stop-wake-fd)))
+      (check "saved image: control, the image has an eventfd"
+             (eventfd-p old)
+             t)
+      (unwind-protect
+           (progn
+             (web-skeleton::forget-stop-wake-fd)
+             (check "saved image: the process is left with none, and what the number named is not closed"
+                    (list web-skeleton::*stop-wake-fd* (eventfd-p old))
+                    '(nil t))
+             (%call-with-bare-server 1
+               (lambda (port)
+                 (check "saved image: the next start-server makes another, and serves"
+                        (list (eventfd-p web-skeleton::*stop-wake-fd*)
+                              (eql web-skeleton::*stop-wake-fd* old)
+                              (and port
+                                   (let ((*test-port* port))
+                                     (ignore-errors
+                                      (test-http-request :get "/")))))
+                        '(t nil 200)))))
+        ;; Unless the image still takes it for its own.
+        (when (and (eventfd-p old)
+                   (not (eql web-skeleton::*stop-wake-fd* old)))
+          (web-skeleton::%close old))))))
+
+(defun test-harness-a-stop-ends-start-servers-wait-at-once ()
+  "A stop wakes START-SERVER's wait as it wakes the workers, so the call
+   returns within moments of the stop, not when *WORKER-WAKE-INTERVAL*
+   runs out: with an interval of three seconds, a one-worker server left
+   idle returns within a second of the stop. Left to its interval
+   instead, the wait returns up to three seconds on, time that a restart
+   which stops the old process before starting the new one spends with
+   nothing listening.
+
+   Three stops, each early in the wait's first interval:
+   - SIGTERM, a fifth of a second in: the handler the run installed,
+     called as the signal would call it, the handler being recorded by
+     wrapping ENABLE-INTERRUPT;
+   - SIGTERM from :ON-LISTEN, before the wait has begun;
+   - a later START-SERVER in the image, which the earlier run ends for.
+   Ctrl-C interrupts the wait, whatever the interval.
+
+   And a stop already due when the wait begins is seen without waiting,
+   which matters when the wait has nothing to wake it: with /dev/null's
+   descriptor in *STOP-WAKE-FD*, which epoll_ctl refuses, a stop asked
+   for from :ON-LISTEN has the wait log that it is shutting down within a
+   second, not after sleeping out the interval. The worker cannot be
+   woken either, so the call itself returns once the worker has seen the
+   stop."
+  (format t "~%Harness: a stop ends start-server's wait at once~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (threads nil))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 1
+          *worker-wake-interval* 3)
+    (labels ((run (name &optional on-up)
+               ;; A thread running START-SERVER, once it listens, ON-UP
+               ;; called from :ON-LISTEN first.
+               (let* ((up (sb-thread:make-semaphore))
+                      (thread (sb-thread:make-thread
+                               (lambda ()
+                                 (start-server
+                                  :host #(127 0 0 1) :port 0 :workers 1
+                                  :on-listen (lambda (p)
+                                               (declare (ignore p))
+                                               (when on-up (funcall on-up))
+                                               (sb-thread:signal-semaphore up))
+                                  :handler (lambda (req)
+                                             (declare (ignore req))
+                                             (make-text-response 200 name))))
+                               :name name)))
+                 (push thread threads)
+                 (and (sb-thread:wait-on-semaphore up :timeout 10) thread)))
+             (run-recording-sigterm (name &optional on-up)
+               ;; RUN, with the SIGTERM handler the run installs recorded
+               ;; as it does, before :ON-LISTEN: the thread and the
+               ;; handler. ON-UP is called with the handler.
+               (let ((sigterm nil))
+                 (sb-int:encapsulate 'sb-sys:enable-interrupt 'recorded
+                                     (lambda (real signal handler &rest more)
+                                       (when (and (eql signal sb-unix:sigterm)
+                                                  (functionp handler)
+                                                  (null sigterm))
+                                         (setf sigterm handler))
+                                       (apply real signal handler more)))
+                 (let ((thread (unwind-protect
+                                    (run name (and on-up
+                                                   (lambda ()
+                                                     (funcall on-up sigterm))))
+                                 (sb-int:unencapsulate 'sb-sys:enable-interrupt
+                                                       'recorded))))
+                   (values thread sigterm))))
+             (send-sigterm (handler)
+               (when handler
+                 (funcall handler sb-unix:sigterm nil nil)))
+             (returns-within-p (thread seconds)
+               (and thread
+                    (handler-case
+                        (progn (sb-thread:join-thread thread :timeout seconds)
+                               t)
+                      (error () nil))))
+             (stop-all ()
+               ;; The flag and a stop's wake-up, so that a run left running
+               ;; here ends without waiting out the interval.
+               (setf web-skeleton::*shutdown* t)
+               (web-skeleton::wake-for-stop)))
+      (unwind-protect
+           (progn
+             ;; SIGTERM.
+             (multiple-value-bind (server sigterm)
+                 (run-recording-sigterm "ended-by-sigterm")
+               (sleep 0.2)
+               (send-sigterm sigterm)
+               (check "sigterm: start-server returns within a second"
+                      (list (functionp sigterm) (returns-within-p server 1))
+                      '(t t)))
+             ;; SIGTERM before the wait watches for its wake-up.
+             (multiple-value-bind (server sigterm)
+                 (run-recording-sigterm "ended-from-on-listen" #'send-sigterm)
+               (check "sigterm from :on-listen: start-server returns within a second"
+                      (list (functionp sigterm) (returns-within-p server 1))
+                      '(t t)))
+             ;; A later START-SERVER.
+             (let ((earlier (run "earlier")))
+               (sleep 0.2)
+               (let ((later (run "later")))
+                 (check "a later run: the earlier start-server returns within a second"
+                        (list (not (null later)) (returns-within-p earlier 1))
+                        '(t t))
+                 (stop-all)
+                 (check "a later run: and the later one ends when told to"
+                        (returns-within-p later 10)
+                        t)))
+             ;; A stop due before the wait begins, and nothing to wake it.
+             (let ((saved-fd web-skeleton::*stop-wake-fd*)
+                   (asked nil)
+                   (seen nil))
+               (sb-int:encapsulate 'web-skeleton::log-info 'stop-seen
+                                   (lambda (real format-string &rest args)
+                                     (when (and (equal format-string
+                                                       "shutting down")
+                                                (null seen))
+                                       (setf seen (get-internal-real-time)))
+                                     (apply real format-string args)))
+               (with-open-file (devnull "/dev/null" :direction :output
+                                                    :if-exists :append)
+                 (unwind-protect
+                      (progn
+                        (setf web-skeleton::*stop-wake-fd*
+                              (sb-sys:fd-stream-fd devnull))
+                        (let ((server (run "nothing-to-wake-its-wait"
+                                           (lambda ()
+                                             (setf asked (get-internal-real-time)
+                                                   web-skeleton::*shutdown* t)))))
+                          (check "a stop due as the wait begins, with nothing to wake it: seen within a second"
+                                 (list (returns-within-p server 10)
+                                       (and asked seen
+                                            (< (/ (- seen asked)
+                                                  internal-time-units-per-second)
+                                               1)))
+                                 '(t t))))
+                   (sb-int:unencapsulate 'web-skeleton::log-info 'stop-seen)
+                   (setf web-skeleton::*stop-wake-fd* saved-fd)))))
+        (stop-all)
+        (dolist (thread threads)
+          (unless (returns-within-p thread 10)
+            (ignore-errors (sb-thread:terminate-thread thread))))
+        (setf web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll)))))
+
+(defun test-harness-workers-serve-when-the-stop-eventfd-cannot-be-watched ()
+  "A worker whose epoll set refuses *STOP-WAKE-FD* says so in the log and
+   serves, noticing a stop at its next wake as when there is no eventfd,
+   and START-SERVER's wait does the same. Raised instead, the refusal
+   crashes the worker on every pass of its restart loop, a second apart,
+   and nothing serves the port.
+
+   Stood in for by /dev/null's descriptor in *STOP-WAKE-FD*, which
+   epoll_ctl refuses with EPERM. Two workers: they and the wait each log
+   that they cannot watch it, none crashes, every request is answered,
+   and the run ends at its next wake once told to stop. A stop's
+   wake-ups are written to /dev/null."
+  (format t "~%Harness: workers serve when the stop's eventfd cannot be watched~%")
+  (let ((saved-fd web-skeleton::*stop-wake-fd*)
+        (saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (saved-stream web-skeleton::*log-stream*)
+        (log (make-string-output-stream))
+        (port nil)
+        (up (sb-thread:make-semaphore))
+        (server nil))
+    (with-open-file (devnull "/dev/null" :direction :output :if-exists :append)
+      (unwind-protect
+           (progn
+             ;; Global SETF: the workers read these from threads
+             ;; START-SERVER spawns.
+             (setf web-skeleton::*stop-wake-fd* (sb-sys:fd-stream-fd devnull)
+                   web-skeleton::*shutdown-hooks* nil
+                   web-skeleton::*shutdown* nil
+                   *drain-timeout* 1
+                   *worker-wake-interval* 0.05
+                   web-skeleton::*log-stream* log)
+             (setf server
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (start-server
+                       :host #(127 0 0 1) :port 0 :workers 2
+                       :on-listen (lambda (p)
+                                    (setf port p)
+                                    (sb-thread:signal-semaphore up))
+                       :handler (lambda (req)
+                                  (declare (ignore req))
+                                  (make-text-response 200 "served"))))
+                    :name "unwatched-wake"))
+             (check "unwatchable: control, the server came up"
+                    (not (null (sb-thread:wait-on-semaphore up :timeout 10)))
+                    t)
+             ;; Past the second a crashed worker waits before its restart.
+             (sleep 1.2)
+             (check "unwatchable: every request is answered"
+                    (let ((*test-port* port))
+                      (loop repeat 10
+                            collect (ignore-errors
+                                     (test-http-request :get "/"))))
+                    (make-list 10 :initial-element 200))
+             (setf web-skeleton::*shutdown* t)
+             (check "unwatchable: the run ends at its next wake once told to stop"
+                    (handler-case
+                        (progn (sb-thread:join-thread server :timeout 3) t)
+                      (error () nil))
+                    t))
+        (setf web-skeleton::*shutdown* t)
+        (when server
+          (handler-case (sb-thread:join-thread server :timeout 10)
+            (error () (ignore-errors (sb-thread:terminate-thread server)))))
+        (setf web-skeleton::*stop-wake-fd* saved-fd
+              web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll
+              web-skeleton::*log-stream* saved-stream)))
+    (let ((text (get-output-stream-string log)))
+      (check "unwatchable: both workers and the wait say they cannot watch it, and none crashes"
+             (list (loop with start = 0
+                         for at = (search "cannot watch fd" text :start2 start)
+                         while at
+                         count t
+                         do (setf start (1+ at)))
+                   (not (null (search "crashed" text))))
+             '(3 nil)))))
+
 (defun test-harness-a-superseded-run-lets-go-of-its-claim ()
   "A START-SERVER whose run a later one in the image has replaced lets go
    of its port's claim, and stops asking for a claim it was waiting on.
@@ -4835,7 +5261,9 @@
    shutdown hooks to the later run.
 
    The later run is stood in for by moving *RUN-GENERATION* on by hand,
-   which is all a later START-SERVER is to the wait of an earlier one.
+   which is what a later START-SERVER changes for the wait of an earlier
+   one. The wait sees it at its next wake, where a real one's wake-up
+   would end the wait at once.
    Who holds a claim is asked of CLAIM-PORT, its answer given straight
    back: a claim that is free is taken, and let go again."
   (format t "~%Harness: a superseded run lets go of its port's claim~%")
@@ -11587,6 +12015,10 @@
     (test-harness-a-replaced-run-returns-and-leaves-the-later-run-its-own)
     (test-harness-a-run-ending-as-a-later-one-starts-leaves-it-the-hooks)
     (test-harness-a-start-that-lands-during-another-replaces-it)
+    (test-harness-a-saved-image-starts-without-the-stop-eventfd)
+    (test-harness-a-stop-closes-an-idle-workers-listener-at-once)
+    (test-harness-a-stop-ends-start-servers-wait-at-once)
+    (test-harness-workers-serve-when-the-stop-eventfd-cannot-be-watched)
     (test-harness-a-superseded-run-lets-go-of-its-claim)
     (test-harness-a-drain-closes-its-listener-first)
     (test-harness-a-kernel-chosen-port-is-claimed-too)

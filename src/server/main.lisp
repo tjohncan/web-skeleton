@@ -930,6 +930,114 @@
       (and *worker-generation*
            (/= *worker-generation* *run-generation*))))
 
+(sb-ext:defglobal *stop-wake-fd* nil
+  "An eventfd that every worker watches, and every START-SERVER's wait,
+   written to by WAKE-FOR-STOP so that a stop reaches each at once:
+   SIGTERM, a run's wait ending, and a later run beginning. NIL until the
+   first START-SERVER in the image makes it, or when it could not be
+   made, and each then notices a stop at its next wake, within
+   *WORKER-WAKE-INTERVAL*.
+
+   Without it a worker idle in epoll_wait notices *SHUTDOWN*, a flag, only
+   when *WORKER-WAKE-INTERVAL* runs out, and until then its listener stays
+   in the port's SO_REUSEPORT group. The kernel goes on handing it
+   connections, and its drain resets them when it closes the listener: in
+   a handover, one for each idle worker of the old server, which the new
+   server beside it would have served. And START-SERVER's wait, asleep for
+   the same interval, returns up to that long after the stop, which a
+   restart that stops the old process before starting the new one spends
+   with nothing listening.
+
+   Kept open for the image's life, so that a write cannot land on a
+   descriptor closed and given to something else. A process started from
+   a saved image has none of the image's descriptors, and the number
+   would name whatever that process opened in its place, or nothing, so
+   FORGET-STOP-WAKE-FD lets go of it as that process starts.
+
+   Never read: each watcher has it edge-triggered in an epoll set of its
+   own, so each write wakes each watcher once, and one whose run has not
+   stopped goes back to waiting. Readable from its first write on, it
+   also wakes a watcher once as the watcher adds it.")
+
+(defun ensure-stop-wake-fd ()
+  "Make *STOP-WAKE-FD* unless it has been made, and answer it, or NIL
+   when eventfd(2) refuses, which is logged. Takes no lock: two starts at
+   once may each make one, and the one that finds the other's in place
+   closes its own."
+  (or *stop-wake-fd*
+      (let ((fd (%eventfd 0 (logior +efd-cloexec+ +efd-nonblock+))))
+        (cond ((< fd 0)
+               (log-warn "no eventfd to wake the workers when a stop is ~
+                          asked for (~a): each notices it at its next ~
+                          wake, within *worker-wake-interval*"
+                         (errno-string (get-errno)))
+               nil)
+              ((null (sb-ext:compare-and-swap
+                      (symbol-value '*stop-wake-fd*) nil fd))
+               fd)
+              (t
+               (%close fd)
+               *stop-wake-fd*)))))
+
+(defun forget-stop-wake-fd ()
+  "Leave this process without *STOP-WAKE-FD*, so that its first
+   START-SERVER makes it an eventfd of its own. On SB-EXT:*INIT-HOOKS*,
+   which a process started from a saved image runs as it starts: the
+   number it was saved with names a descriptor of the process that saved
+   it, and here whatever was opened in its place, or nothing. Let go of,
+   not closed, since here it is not the eventfd's to close.
+
+   Not on SB-EXT:*SAVE-HOOKS*: SBCL runs those before it refuses a save
+   with other threads running, and a server running on would be left
+   without its wake-ups."
+  (setf *stop-wake-fd* nil))
+
+(pushnew 'forget-stop-wake-fd sb-ext:*init-hooks*)
+
+(defun forget-stop-wake-fd-first ()
+  "Put FORGET-STOP-WAKE-FD at the head of SB-EXT:*INIT-HOOKS*, so that a
+   process started from the saved image runs it before any hook an
+   application added after loading the framework. SBCL runs the hooks in
+   their order on the list, and a hook pushed later is nearer its head:
+   one that starts a server would otherwise take the number the image was
+   saved with for its eventfd. On SB-EXT:*SAVE-HOOKS*. It only reorders
+   the list, so a save SBCL refuses changes nothing that matters."
+  (setf sb-ext:*init-hooks*
+        (cons 'forget-stop-wake-fd
+              (remove 'forget-stop-wake-fd sb-ext:*init-hooks*))))
+
+(pushnew 'forget-stop-wake-fd-first sb-ext:*save-hooks*)
+
+(defun watch-stop-wake (epoll-fd who)
+  "Add *STOP-WAKE-FD* to EPOLL-FD, edge-triggered, so that a stop ends
+   WHO's epoll_wait at once, and answer true; or NIL when there is no
+   eventfd, or when epoll_ctl refuses it, which is logged. WHO goes on
+   without it then, and notices a stop at its next wake, within
+   *WORKER-WAKE-INTERVAL*, as when there is no eventfd."
+  (let ((wake *stop-wake-fd*))
+    (when wake
+      (handler-case
+          (progn (epoll-add epoll-fd wake (logior +epollin+ +epollet+))
+                 t)
+        (error (e)
+          (log-warn "~a cannot watch fd ~d, the eventfd a stop wakes it ~
+                     by (~a): it notices a stop at its next wake, within ~
+                     *worker-wake-interval*"
+                    who wake e)
+          nil)))))
+
+(defun wake-for-stop ()
+  "End every worker's epoll_wait in the image at once, and every
+   START-SERVER's wait, through *STOP-WAKE-FD*, so each looks at whether
+   its run has stopped now rather than at its next wake. Takes no lock, so
+   the SIGTERM handler can call it, and its write cannot block, the
+   eventfd being nonblocking."
+  (let ((fd *stop-wake-fd*))
+    (when fd
+      (sb-alien:with-alien ((one (sb-alien:unsigned 64) 1))
+        (%write fd (sb-alien:alien-sap (sb-alien:addr one)) 8))))
+  nil)
+
 (defparameter *drain-timeout* 5
   "Seconds to wait for connections to drain during graceful shutdown.
    Whole seconds: added to the clock, a fraction would turn the deadline
@@ -938,8 +1046,8 @@
 
 (defparameter *worker-wake-interval* 1
   "Seconds a worker's event loop may sleep in epoll_wait before waking to
-   do periodic work, and the interval between shutdown-signal checks in
-   the main thread's wait loop.
+   do periodic work, and the longest START-SERVER's wait goes between its
+   looks at its run.
 
    This is the floor under everything periodic. A worker with no I/O is
    asleep in the kernel, so nothing that rides the event loop can happen
@@ -947,10 +1055,14 @@
    work prompt, and the cost is one syscall return per worker per
    interval.
 
-   Default 1 second balances wake-up overhead against shutdown
-   responsiveness. Test harnesses bind this to a small value (e.g. 0.05)
-   so teardown doesn't wait a full second per call. Float accepted —
-   the worker converts to ms for epoll_wait.
+   Default 1 second balances wake-up overhead against how soon a run
+   notices *SHUTDOWN* set directly, which only these wakes look at. A
+   stop asked for by SIGTERM, by Ctrl-C or by a later START-SERVER does
+   not wait on that: it wakes the workers and the wait at once whatever
+   this is (*STOP-WAKE-FD*). Test harnesses, which stop a server by
+   setting the flag, bind this to a small value (e.g. 0.05) so teardown
+   doesn't wait a full second per call. Float accepted — the worker
+   converts to ms for epoll_wait.
 
    It does not set the periodic-maintenance cadence, but it bounds it.
    RUN-EVENT-LOOP gates the idle sweep and the census publish on a
@@ -960,6 +1072,36 @@
    sets it to 0.05 and the sweep still runs at 1 Hz. Raising it past a
    second does the opposite for a worker with no traffic to wake it: the
    sweep, the publish and the ping all wait out the full interval.")
+
+(defun make-stop-waiter ()
+  "An epoll set watching *STOP-WAKE-FD*, so that START-SERVER's wait ends
+   at a stop as a worker's epoll_wait does; or NIL when there is no
+   eventfd, or the set cannot be made or made to watch it, which is
+   logged, and the wait then sleeps."
+  (when *stop-wake-fd*
+    (let ((epoll-fd (handler-case (epoll-create)
+                      (error (e)
+                        (log-warn "start-server's wait has no epoll set to ~
+                                   watch the eventfd a stop wakes it by ~
+                                   (~a): it notices a stop within ~
+                                   *worker-wake-interval*"
+                                  e)
+                        nil))))
+      (when epoll-fd
+        (if (watch-stop-wake epoll-fd "start-server's wait")
+            epoll-fd
+            (progn (%close epoll-fd) nil))))))
+
+(defun await-stop (waiter event-buf)
+  "Wait until a stop's wake-up reaches WAITER, an epoll set from
+   MAKE-STOP-WAITER, or *WORKER-WAKE-INTERVAL* has passed, whichever is
+   first; with no WAITER, sleep the interval. EVENT-BUF holds one event."
+  (if waiter
+      ;; Converted as a worker's loop converts it.
+      (epoll-wait waiter event-buf 1
+                  (max 10 (round (* *worker-wake-interval* 1000))))
+      (sleep *worker-wake-interval*))
+  nil)
 
 (defconstant +max-events+ 64
   "Maximum events to process per epoll_wait call. Internal — not a
@@ -2770,12 +2912,23 @@
                         ;; only after a drain. Still NIL in the cleanup below
                         ;; means a condition is unwinding through it.
                         (loop-returned nil))
-                   (log-info "worker ~d started (epoll fd ~d)"
-                             worker-id epoll-fd)
-                   (epoll-add epoll-fd (socket-fd listener)
-                              (logior +epollin+ +epollet+))
+                   ;; Everything after EPOLL-CREATE is inside this, so that
+                   ;; a registration that raises closes the epoll fd on its
+                   ;; way out, rather than leaving it open behind a restart
+                   ;; that makes another.
                    (unwind-protect
                        (progn
+                         (log-info "worker ~d started (epoll fd ~d)"
+                                   worker-id epoll-fd)
+                         (epoll-add epoll-fd (socket-fd listener)
+                                    (logior +epollin+ +epollet+))
+                         ;; A stop's wake-up. Its event ends the epoll_wait
+                         ;; and finds no connection, and the loop comes round
+                         ;; to WORKER-STOPPING-P. See *STOP-WAKE-FD*. One that
+                         ;; cannot be watched is logged, and the worker
+                         ;; serves without it.
+                         (watch-stop-wake epoll-fd
+                                          (format nil "worker ~d" worker-id))
                          (run-event-loop listener epoll-fd handler ws-handler
                                          on-tick)
                          (setf loop-returned t))
@@ -3400,13 +3553,15 @@
 
 (defun hold-run-signals ()
   "Install the run's SIGTERM handler, which sets *SHUTDOWN* as Ctrl-C
-   does, and count the run among those holding it. Counted only once it
-   is installed, so a raise from the install leaves the count as it was."
+   does and wakes the workers and the run's wait to see it, and count the
+   run among those holding it. Counted only once it is installed, so a
+   raise from the install leaves the count as it was."
   (sb-thread:with-mutex (*signals-lock*)
     (sb-sys:enable-interrupt sb-unix:sigterm
                              (lambda (signal info context)
                                (declare (ignore signal info context))
-                               (setf *shutdown* t)))
+                               (setf *shutdown* t)
+                               (wake-for-stop)))
     (incf *runs-holding-sigterm*)))
 
 (defun release-run-signals ()
@@ -3754,6 +3909,13 @@
                       (:positive-whole-seconds "a positive whole number of seconds")
                       (:count "an integer, 0 or more")
                       (:positive-count "a positive integer"))))
+  ;; Not a check: the eventfd a stop wakes the workers by, made before
+  ;; anything is taken. It is the image's, made by its first START-SERVER
+  ;; and kept, and refuses nothing, so a start refused below has nothing of
+  ;; it to undo; and made here, its making is not among what lies between
+  ;; the bind and the cleanup that would close the listener. See
+  ;; *STOP-WAKE-FD*.
+  (ensure-stop-wake-fd)
   ;; Twelfth and last, and the two that take something: the claim on PORT
   ;; and the first listener. Both come before anything changes, so a start
   ;; refused by either leaves everything as it was: an earlier run's
@@ -3782,10 +3944,11 @@
   ;; go of them is this function's last, and has them in scope without one
   ;; more level around everything between here and there. Between the bind
   ;; and that cleanup's UNWIND-PROTECT are a few assignments, two steps of
-  ;; them under *RUN-LOCK*, and nothing else that waits: no holder keeps
-  ;; that lock for more than a few assignments. A thread ended in the
-  ;; middle of them leaves the claim and the listener to their sockets'
-  ;; finalizers, which close them at a collection.
+  ;; them under *RUN-LOCK*, and a write to the eventfd a stop wakes the
+  ;; workers by, which cannot block; nothing else waits, and no holder
+  ;; keeps that lock for more than a few assignments. A thread ended in
+  ;; the middle of them leaves the claim and the listener to their
+  ;; sockets' finalizers, which close them at a collection.
   (unwind-protect
        (progn
          ;; This start is under way: a run that ends from here on leaves
@@ -3889,6 +4052,9 @@
     ;; token already taken away.
     (sb-thread:with-mutex (*run-lock*)
       (setf *starts-pending* (remove token *starts-pending*))))
+  ;; An earlier run's workers and its wait woken, to stop for this run now
+  ;; rather than each at its next wake. See *STOP-WAKE-FD*.
+  (wake-for-stop)
   ;; For the run, SIGPIPE is ignored, so that a write to a peer that has
   ;; gone returns EPIPE, and SIGTERM sets *SHUTDOWN*, as Ctrl-C does.
   ;;
@@ -3965,7 +4131,12 @@
                         ;; whether that asking could not be made: see
                         ;; RETAKE-PORT-CLAIM.
                         (claim-asked-at 0)
-                        (claim-failing nil))
+                        (claim-failing nil)
+                        ;; The epoll set the wait below watches for a
+                        ;; stop's wake-up, and where its event lands: see
+                        ;; AWAIT-STOP.
+                        (waiter nil)
+                        (wait-buf (make-epoll-event-buf 1)))
                     (unwind-protect
                          (progn
                            (dotimes (i workers)
@@ -4006,9 +4177,17 @@
                            ;; socket with nobody behind it. The listener is
                            ;; already accepting into its backlog either way.
                            (when on-listen (funcall on-listen port))
+                           (setf waiter (make-stop-waiter))
                            (handler-case
-                               ;; Main thread waits for interrupt or SIGTERM
-                               (loop (sleep *worker-wake-interval*)
+                               ;; Main thread waits for interrupt or SIGTERM,
+                               ;; or for a later run, each of which ends the
+                               ;; wait at once through WAITER, and otherwise
+                               ;; looks again each interval. A stop already
+                               ;; due, one asked for during :ON-LISTEN say,
+                               ;; is seen without waiting, WAITER or none.
+                               (loop (unless (or *shutdown*
+                                                 (/= generation *run-generation*))
+                                       (await-stop waiter wait-buf))
                                      ;; A later START-SERVER in this image
                                      ;; has begun a run, and this run's
                                      ;; workers stop for it. Nothing of
@@ -4043,6 +4222,9 @@
                              (sb-sys:interactive-interrupt ()
                                (format t "~%")
                                (log-info "interrupted — shutting down"))))
+                      ;; The wait is over, and so is what it watched.
+                      (when waiter
+                        (%close (shiftf waiter nil)))
                       ;; Signal workers to drain and stop. Runs on normal
                       ;; exit, interactive-interrupt, AND a MAKE-THREAD
                       ;; raise partway through the spawn loop. Not once a
@@ -4056,6 +4238,10 @@
                       (sb-thread:with-mutex (*run-lock*)
                         (when (= generation *run-generation*)
                           (setf *shutdown* t)))
+                      ;; And the workers woken to see it, an idle one to
+                      ;; close its listener now rather than at its next
+                      ;; wake: see *STOP-WAKE-FD*.
+                      (wake-for-stop)
                       ;; A worker still inside a handler or a callback when
                       ;; its join gives up is still running, and is said to
                       ;; be, by name, rather than this returning under a

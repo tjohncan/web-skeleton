@@ -267,17 +267,16 @@ logs that it has. A server started the
 plain way after that is refused again.
 
 A stopping server accepts nothing more once it has been told to stop, and
-closes its listeners as its drain begins, which a worker idle in its
-event loop comes to within `*worker-wake-interval*` of the stop. New
-connections then go to the new server while the old one finishes what
-it was already sending. A connection the kernel completed into an old
-listener's queue before that is reset when the listener closes, unless
-`net.ipv4.tcp_migrate_req` is 1 (Linux 5.14 and later): then the kernel
-hands it to the new server's listener, and every connection that arrives
-once the old server has been told to stop is served by the new one.
-Without it, an idle worker's first connection after the stop is
-typically lost that way. A request the old server had accepted and not
-yet read in full is closed, as at any shutdown.
+closes its listeners as its drain begins. SIGTERM and Ctrl-C wake every
+worker to do so at once, an idle one too, so the listeners close within
+moments of the stop. New connections then go to the new server while the
+old one finishes what it was already sending. A connection the kernel
+completed into an old listener's queue before it closed is reset as it
+closes, unless `net.ipv4.tcp_migrate_req` is 1 (Linux 5.14 and later):
+then the kernel hands it to the new server's listener, and every
+connection that arrives once the old server has been told to stop is
+served by the new one. A request the old server had accepted and not yet
+read in full is closed, as at any shutdown.
 
 A plain start during a handover is refused, since the new server
 listens. With no other server on the port, one made once the old
