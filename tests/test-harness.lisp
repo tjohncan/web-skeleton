@@ -4500,6 +4500,182 @@
               *drain-timeout* saved-drain
               *worker-wake-interval* saved-poll)))))
 
+(defun test-harness-a-run-ending-as-a-later-one-starts-leaves-it-the-hooks ()
+  "A START-SERVER run still ending, its drain under way, when a later one
+   is called leaves the shutdown hooks to the later run, as a run the later
+   one replaces does: its own and the later run's run once, at the later
+   run's end. Nor does it set *SHUTDOWN* again once the later run has
+   cleared it.
+
+   Run at the earlier run's end instead, the hooks include the later
+   run's, and run while the later run serves on: a store made for the
+   later run has its reaper stopped for that run's whole life, with
+   nothing logged. And *SHUTDOWN* set again by a run whose wait saw it
+   just before the later run cleared it stops the later run.
+
+   Three overlaps, each with an earlier run that a handler or a client
+   holds in its drain:
+   - on another port, the later run begins while the earlier one waits on
+     a handler taking a second;
+   - on the same port, the later start finds the earlier run's claim held
+     and waits for it, still pending when the earlier run ends. A client
+     reading none of a large response holds that drain, and lets go once
+     the later start is waiting;
+   - for *SHUTDOWN*, a later run is stood in for by moving
+     *RUN-GENERATION* on and clearing the flag as the earlier run logs that
+     it is shutting down: after its wait's look at the flag, before its
+     cleanup's."
+  (format t "~%Harness: a run ending as a later one starts leaves it the hooks~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (big (make-string (* 32 1024 1024) :initial-element #\x))
+        (earlier-hooks 0)
+        (later-hooks 0)
+        (threads nil))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 5
+          *worker-wake-interval* 0.05)
+    (labels ((run (name port &key (body name) (delay 0))
+               ;; A thread running START-SERVER on PORT, whose handler
+               ;; answers BODY after DELAY seconds, and a function answering
+               ;; the port it listens on once it does.
+               (let* ((up (sb-thread:make-semaphore))
+                      (bound nil)
+                      (thread (sb-thread:make-thread
+                               (lambda ()
+                                 (start-server
+                                  :host #(127 0 0 1) :port port :workers 1
+                                  :on-listen (lambda (p)
+                                               (setf bound p)
+                                               (sb-thread:signal-semaphore up))
+                                  :handler (lambda (req)
+                                             (declare (ignore req))
+                                             (sleep delay)
+                                             (make-text-response 200 body))))
+                               :name name)))
+                 (push thread threads)
+                 (values thread
+                         (lambda ()
+                           (and (sb-thread:wait-on-semaphore up :timeout 10)
+                                bound)))))
+             (hooks-run ()
+               (list earlier-hooks later-hooks))
+             (register-both (before-later)
+               ;; One hook now, for the earlier run, and the later run's once
+               ;; BEFORE-LATER has put the earlier run in its drain.
+               (setf earlier-hooks 0
+                     later-hooks 0)
+               (register-cleanup (lambda () (incf earlier-hooks)))
+               (funcall before-later)
+               (register-cleanup (lambda () (incf later-hooks))))
+             (finish (thread)
+               (handler-case (progn (sb-thread:join-thread thread :timeout 15) t)
+                 (error () nil)))
+             (stop (thread)
+               (setf web-skeleton::*shutdown* t)
+               (finish thread)))
+      (unwind-protect
+           (progn
+             ;; On another port.
+             (let ((earlier nil)
+                   (asked nil))
+               (register-both
+                (lambda ()
+                  (multiple-value-bind (thread earlier-port)
+                      (run "earlier" 0 :delay 1)
+                    (let ((port (funcall earlier-port)))
+                      (setf earlier thread
+                            asked (sb-thread:make-thread
+                                   (lambda () (%port-answers-with-p port "earlier"))
+                                   :name "asking-the-earlier-run")))
+                    ;; The handler under way, then the run told to stop.
+                    (sleep 0.2)
+                    (setf web-skeleton::*shutdown* t)
+                    (sleep 0.2))))
+               (multiple-value-bind (later later-port) (run "later" 0)
+                 (let ((port (funcall later-port)))
+                   (check "another port: the earlier run, ending as the later one begins, leaves it every hook"
+                          (list (finish earlier)
+                                (hooks-run)
+                                (%port-answers-with-p port "later"))
+                          '(t (0 0) t))
+                   (check "another port: and the later run's end runs each once"
+                          (list (stop later) (hooks-run))
+                          '(t (1 1)))))
+               (ignore-errors (sb-thread:join-thread asked :timeout 10)))
+             ;; On the same port.
+             (let ((earlier nil)
+                   (port nil)
+                   (stuck nil))
+               (unwind-protect
+                    (progn
+                      (register-both
+                       (lambda ()
+                         (multiple-value-bind (thread earlier-port)
+                             (run "earlier" 0 :body big)
+                           (setf earlier thread
+                                 port (funcall earlier-port)
+                                 stuck (make-instance 'sb-bsd-sockets:inet-socket
+                                                      :type :stream :protocol :tcp))
+                           (sb-bsd-sockets:socket-connect stuck #(127 0 0 1) port)
+                           (let ((stream (sb-bsd-sockets:socket-make-stream
+                                          stuck :output t
+                                                :element-type '(unsigned-byte 8))))
+                             (write-sequence
+                              (%ascii (format nil "GET /big HTTP/1.1~aHost: localhost~a~a"
+                                              *crlf* *crlf* *crlf*))
+                              stream)
+                             (force-output stream))
+                           ;; The response begun and stuck behind the unread
+                           ;; window, then the run told to stop: its drain
+                           ;; closes its listener and waits on the response.
+                           (sleep 0.3)
+                           (setf web-skeleton::*shutdown* t)
+                           (sleep 0.2))))
+                      (multiple-value-bind (later later-port) (run "later" port)
+                        ;; The later start waiting for the held claim, then
+                        ;; the client gone, which ends the earlier drain.
+                        (sleep 0.3)
+                        (sb-bsd-sockets:socket-close stuck)
+                        (setf stuck nil)
+                        (check "the same port: the earlier run, ending as the later start waits for its claim, leaves it every hook"
+                               (list (finish earlier)
+                                     (hooks-run)
+                                     (%port-answers-with-p (funcall later-port) "later"))
+                               '(t (0 0) t))
+                        (check "the same port: and the later run's end runs each once"
+                               (list (stop later) (hooks-run))
+                               '(t (1 1)))))
+                 (when stuck
+                   (ignore-errors (sb-bsd-sockets:socket-close stuck)))))
+             ;; *SHUTDOWN*.
+             (multiple-value-bind (earlier earlier-port) (run "earlier" 0)
+               (funcall earlier-port)
+               (sb-int:encapsulate 'web-skeleton::log-info 'a-later-run-begins
+                                   (lambda (real format-string &rest args)
+                                     (when (and (eq sb-thread:*current-thread* earlier)
+                                                (equal format-string "shutting down"))
+                                       (incf web-skeleton::*run-generation*)
+                                       (setf web-skeleton::*shutdown* nil))
+                                     (apply real format-string args)))
+               (unwind-protect
+                    (progn
+                      (setf web-skeleton::*shutdown* t)
+                      (check "*shutdown*: a run whose later one cleared the flag after its wait looked leaves it clear"
+                             (list (finish earlier) web-skeleton::*shutdown*)
+                             '(t nil)))
+                 (sb-int:unencapsulate 'web-skeleton::log-info 'a-later-run-begins))))
+        (setf web-skeleton::*shutdown* t)
+        (dolist (thread threads)
+          (unless (finish thread)
+            (ignore-errors (sb-thread:terminate-thread thread))))
+        (setf web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll)))))
+
 (defun test-harness-a-drain-closes-its-listener-first ()
   "A worker that begins its drain closes its listener then, not once the
    drain has ended. Open, the listener stays in the port's SO_REUSEPORT
@@ -4589,9 +4765,9 @@
    Its workers stop for the later run, so nothing of it serves the port.
    A claim it kept would have the next server started there refused, for
    a server that is not serving; one it went on asking for would be taken
-   once its holder let go, with the same result. Its call still waits for
-   shutdown, since returning through its cleanup would stop the later run
-   as well.
+   once its holder let go, with the same result. Its call returns once its
+   workers have stopped, through a cleanup that leaves *SHUTDOWN* and the
+   shutdown hooks to the later run.
 
    The later run is stood in for by moving *RUN-GENERATION* on by hand,
    which is all a later START-SERVER is to the wait of an earlier one.
@@ -11344,6 +11520,7 @@
     (test-harness-starts-past-a-held-claim-go-one-at-a-time)
     (test-harness-a-stopped-server-puts-sbcls-sigterm-handler-back)
     (test-harness-a-replaced-run-returns-and-leaves-the-later-run-its-own)
+    (test-harness-a-run-ending-as-a-later-one-starts-leaves-it-the-hooks)
     (test-harness-a-superseded-run-lets-go-of-its-claim)
     (test-harness-a-drain-closes-its-listener-first)
     (test-harness-a-kernel-chosen-port-is-claimed-too)

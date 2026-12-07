@@ -1901,7 +1901,9 @@ function above does on every call.
 A `start-server` that a later one in the same image replaces returns as
 soon as its workers have stopped, and runs no hooks. Its hooks, and
 those registered for the later run, run at the later run's end, after
-its own drain.
+its own drain. So do those of a run still ending, its drain under way,
+when a later `start-server` is called, or at the end of the next run
+when that call is refused.
 
 ### Concurrent store
 
@@ -1961,12 +1963,12 @@ an error at `make-store` time rather than silently skipping the reaper.
 The reaper sleeps between sweeps and costs nothing while it waits. It
 stops when the `start-server` run it was made before or during ends,
 since that run consumes the hook, or, for a run that a later
-`start-server` replaces, when the later run ends. A store made once at
-load time, as above, and used across several runs in one image (a
-server restarted at the REPL) reaps during the first only; make it in
-the function that starts the server when that matters.
-`stop-store-reaper` stops one sooner, for a store the application
-retires, and lets the store be collected.
+`start-server` replaces or is called while it drains, when the later
+run ends. A store made once at load time, as above, and used across
+several runs in one image (a server restarted at the REPL) reaps during
+the first only; make it in the function that starts the server when
+that matters. `stop-store-reaper` stops one sooner, for a store the
+application retires, and lets the store be collected.
 
 Two locking hazards to know about:
 
