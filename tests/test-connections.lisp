@@ -5892,6 +5892,114 @@
               *worker-wake-interval* saved-poll
               web-skeleton:*linger-timeout* saved-linger)))))
 
+(defun test-ws-a-shutdown-sends-its-1001-behind-queued-replies-e2e ()
+  "A WebSocket with frames still queued when the server stops gets them
+   all, whole, and then its 1001 and the end of the stream: the drain
+   appends the close frame behind what is queued, as the server's other
+   closes of a WebSocket with frames pending do. Closed after them
+   without a close frame instead, the WebSocket a server is busiest
+   answering, with a reply pending most of the time, is the one that
+   never reads why it was closed.
+
+   The server answers each of the client's frames with 16 KiB of text.
+   The client asks for 32 of them with a receive buffer of a few KiB and
+   reads nothing until the stop. The handler sets its own connection's
+   send buffer as small, which the kernel otherwise grows to take the
+   whole reply, so that most of the half megabyte waits in the server's
+   queue, under *MAX-WRITE-BACKLOG*, when the drain begins. Then the
+   client reads to the end of the stream."
+  (format t "~%WebSocket: a shutdown's 1001 goes behind queued replies~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (reply (build-ws-text (make-string 16384 :initial-element #\r)))
+        (up (sb-thread:make-semaphore))
+        (port nil)
+        (server nil)
+        (socket nil)
+        (stream nil))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 5
+          *worker-wake-interval* 0.05)
+    (unwind-protect
+         (progn
+           (setf server
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (start-server
+                     :host #(127 0 0 1) :port 0 :workers 1
+                     :on-listen (lambda (p)
+                                  (setf port p)
+                                  (sb-thread:signal-semaphore up))
+                     :handler (lambda (req) (declare (ignore req)) :upgrade)
+                     :ws-handler (let ((pinned nil))
+                                   (lambda (conn frame)
+                                     (declare (ignore frame))
+                                     ;; SO_SNDBUF, set once and so held:
+                                     ;; the kernel stops growing it.
+                                     (unless pinned
+                                       (setf pinned t)
+                                       (sb-alien:with-alien ((size sb-alien:int 4096))
+                                         (sb-alien:alien-funcall
+                                          (sb-alien:extern-alien
+                                           "setsockopt"
+                                           (function sb-alien:int sb-alien:int
+                                                     sb-alien:int sb-alien:int
+                                                     sb-alien:system-area-pointer
+                                                     sb-alien:unsigned))
+                                          (web-skeleton::connection-fd conn)
+                                          web-skeleton::+sol-socket+ 7
+                                          (sb-alien:alien-sap (sb-alien:addr size))
+                                          4)))
+                                     reply))))
+                  :name "ws-queued-replies"))
+           (check "queued replies: control, the server came up"
+                  (not (null (sb-thread:wait-on-semaphore up :timeout 10)))
+                  t)
+           (setf socket (make-instance 'sb-bsd-sockets:inet-socket
+                                       :type :stream :protocol :tcp))
+           ;; Set before the connect, so that the window it offers is small
+           ;; from the start.
+           (setf (sb-bsd-sockets:sockopt-receive-buffer socket) 4096)
+           (sb-bsd-sockets:socket-connect socket #(127 0 0 1) port)
+           (setf stream (sb-bsd-sockets:socket-make-stream
+                         socket :input t :output t
+                                :element-type '(unsigned-byte 8)))
+           (%ws-client-upgrade stream)
+           (dotimes (i 32)
+             (write-sequence (%ws-client-frame 2 "more") stream))
+           (force-output stream)
+           ;; The frames read and answered, most of the answers queued.
+           (sleep 0.5)
+           (setf web-skeleton::*shutdown* t)
+           (multiple-value-bind (got reason) (read-until-bounded stream :seconds 5)
+             (let ((fill (length got)))
+               (check "queued replies: every reply arrives whole, then the 1001, then the end of the stream"
+                      (list fill
+                            (and (>= fill 4)
+                                 (coerce (subseq got (- fill 4)) 'list))
+                            reason)
+                      (list (+ (* 32 (length reply)) 4)
+                            '(#x88 2 3 #xE9)
+                            :eof))))
+           (ignore-errors (close stream))
+           (ignore-errors (sb-bsd-sockets:socket-close socket))
+           (check "queued replies: and the drain ends once the client has closed"
+                  (handler-case (progn (sb-thread:join-thread server :timeout 3) t)
+                    (error () nil))
+                  t))
+      (when stream (ignore-errors (close stream)))
+      (when socket (ignore-errors (sb-bsd-sockets:socket-close socket)))
+      (setf web-skeleton::*shutdown* t)
+      (when server
+        (handler-case (sb-thread:join-thread server :timeout 10)
+          (error () (ignore-errors (sb-thread:terminate-thread server)))))
+      (setf web-skeleton::*shutdown-hooks* saved-hooks
+            *drain-timeout* saved-drain
+            *worker-wake-interval* saved-poll))))
+
 (defun test-ws-backlog-full-is-logged-through-the-throttle ()
   "A WebSocket closed because a reply met *MAX-WRITE-BACKLOG* is logged
    through LOG-THROTTLED, under a kind of its own, as the lines for a bad
@@ -6978,6 +7086,7 @@
     (test-ws-close-from-a-handler-e2e)
     (test-ws-server-close-lingers-for-a-client-still-sending-e2e)
     (test-ws-a-shutdown-close-lingers-for-a-client-still-sending-e2e)
+    (test-ws-a-shutdown-sends-its-1001-behind-queued-replies-e2e)
     (test-ws-backlog-full-is-logged-through-the-throttle)
     (test-ws-largest-frame-fills-the-read-buffer-and-is-delivered)
     (test-ws-message-deadline-e2e)

@@ -1653,18 +1653,24 @@
               ;; interprets the close frame's FIN+opcode byte as
               ;; the ping's length, then waits forever. Same
               ;; discipline ping-ws-connections itself uses
-              ;; (queue only when nothing is in flight). If a
-              ;; write IS in flight, transition to :closing and
-              ;; let handle-client-write tear the connection
-              ;; down after the partial write finishes — the
-              ;; peer sees a truncated frame rather than a
-              ;; corrupt one.
+              ;; (queue only when nothing is in flight). With a
+              ;; write in flight, the 1001 is appended behind it
+              ;; instead, and goes out after it.
               ;; Pending counts the append queue as well as the head,
               ;; so a connection with frames stacked behind the one in
               ;; flight takes the same branch rather than having the
               ;; close frame overwrite the head out from under them.
               (cond
                 ((plusp (connection-write-pending conn))
+                 ;; Behind what is queued, as the server's other closes
+                 ;; of a WebSocket with frames pending are queued: every
+                 ;; frame goes out whole, the 1001 after them, and
+                 ;; :CLOSING lingers once it has. A client whose frames
+                 ;; are answered almost always has one pending, so it is
+                 ;; most such clients' 1001. Refused at
+                 ;; *MAX-WRITE-BACKLOG*, the connection closes after what
+                 ;; is queued, without one.
+                 (connection-append-write conn (build-ws-close 1001))
                  (setf (connection-state conn) :closing))
                 (t
                  (connection-queue-write conn (build-ws-close 1001))
