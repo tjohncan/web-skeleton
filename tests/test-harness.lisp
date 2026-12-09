@@ -4676,6 +4676,71 @@
               *drain-timeout* saved-drain
               *worker-wake-interval* saved-poll)))))
 
+(defun test-harness-a-start-that-lands-during-another-replaces-it ()
+  "A START-SERVER that becomes a run while another start is still on its
+   way up replaces that one, as a later START-SERVER always does: the
+   earlier run sees itself replaced, its workers stop and its call
+   returns. A run's generation is taken in the step in which it moves
+   *RUN-GENERATION* on. Read back from the global later instead, it is the
+   later run's, and neither run sees itself replaced: both serve, and one
+   stop ends both.
+
+   The later start is stood in for by moving *RUN-GENERATION* on by hand
+   as the run logs that it is starting: after the step in which it became
+   a run, and before its workers exist."
+  (format t "~%Harness: a start that lands during another replaces it~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (up (sb-thread:make-semaphore))
+        (server nil))
+    ;; Global SETF: the workers read these from threads START-SERVER spawns.
+    (setf web-skeleton::*shutdown-hooks* nil
+          web-skeleton::*shutdown* nil
+          *drain-timeout* 1
+          *worker-wake-interval* 0.05)
+    ;; By the thread's name, which it has from its first instruction, and
+    ;; not by the thread object, which is SERVER only once MAKE-THREAD has
+    ;; returned here.
+    (sb-int:encapsulate 'web-skeleton::log-info 'a-later-start-lands
+                        (lambda (real format-string &rest args)
+                          (when (and (equal (sb-thread:thread-name
+                                             sb-thread:*current-thread*)
+                                            "landed-on")
+                                     (stringp format-string)
+                                     (search "starting ~d worker" format-string))
+                            (incf web-skeleton::*run-generation*))
+                          (apply real format-string args)))
+    (unwind-protect
+         (progn
+           (setf server
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (start-server
+                     :host #(127 0 0 1) :port 0 :workers 1
+                     :on-listen (lambda (p)
+                                  (declare (ignore p))
+                                  (sb-thread:signal-semaphore up))
+                     :handler (lambda (req)
+                                (declare (ignore req))
+                                (make-text-response 200 "landed-on"))))
+                  :name "landed-on"))
+           (check "landed on: control, the run came up"
+                  (not (null (sb-thread:wait-on-semaphore up :timeout 10)))
+                  t)
+           (check "landed on: the run sees itself replaced, and its call returns"
+                  (handler-case (progn (sb-thread:join-thread server :timeout 3) t)
+                    (error () nil))
+                  t))
+      (sb-int:unencapsulate 'web-skeleton::log-info 'a-later-start-lands)
+      (setf web-skeleton::*shutdown* t)
+      (when server
+        (handler-case (sb-thread:join-thread server :timeout 10)
+          (error () (ignore-errors (sb-thread:terminate-thread server)))))
+      (setf web-skeleton::*shutdown-hooks* saved-hooks
+            *drain-timeout* saved-drain
+            *worker-wake-interval* saved-poll))))
+
 (defun test-harness-a-drain-closes-its-listener-first ()
   "A worker that begins its drain closes its listener then, not once the
    drain has ended. Open, the listener stays in the port's SO_REUSEPORT
@@ -11521,6 +11586,7 @@
     (test-harness-a-stopped-server-puts-sbcls-sigterm-handler-back)
     (test-harness-a-replaced-run-returns-and-leaves-the-later-run-its-own)
     (test-harness-a-run-ending-as-a-later-one-starts-leaves-it-the-hooks)
+    (test-harness-a-start-that-lands-during-another-replaces-it)
     (test-harness-a-superseded-run-lets-go-of-its-claim)
     (test-harness-a-drain-closes-its-listener-first)
     (test-harness-a-kernel-chosen-port-is-claimed-too)

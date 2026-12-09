@@ -907,11 +907,12 @@
    among them, and the later run would serve with its own already run.")
 
 (sb-ext:defglobal *run-lock* (sb-thread:make-mutex :name "start-server runs")
-  "Held while a start becomes a run, moving *RUN-GENERATION* on and
-   clearing *SHUTDOWN*, or gives up before it does; and while a run that
-   is ending decides whether *SHUTDOWN* and the shutdown hooks are still
-   its own. A run that set *SHUTDOWN* just after a later run had cleared
-   it would stop the later run.
+  "Held while a start becomes a run, moving *RUN-GENERATION* on, taking
+   it as the run's own, putting the run's census in place and clearing
+   *SHUTDOWN*, or gives up before it does; and while a run that is ending
+   decides whether *SHUTDOWN* and the shutdown hooks are still its own. A
+   run that set *SHUTDOWN* just after a later run had cleared it would
+   stop the later run.
 
    Held for a few assignments at a time, and never across I/O or a log
    line, since START-SERVER takes it between binding its first listener
@@ -3450,7 +3451,8 @@
 (defun start-server (&key (host #(127 0 0 1)) (port 8081) (workers (cpu-count))
                           handler ws-handler body-handler on-listen on-tick
                           share-port
-                     &aux claim listener0 (token (list :start)))
+                     &aux claim listener0 (token (list :start))
+                          generation census)
   "Start the server with WORKERS event loops on HOST:PORT.
    HOST is a 4-byte IPv4 vector or a 16-byte IPv6 vector, and
    MAKE-TCP-LISTENER dispatches the socket family on its length. Default
@@ -3860,24 +3862,33 @@
          ;; From here the start changes things, and nothing below refuses
          ;; it.
          ;;
+         ;; The run's census, sized here, before any worker exists, because
+         ;; a worker's slot index is its id and the vector has to be there
+         ;; when the first tick publishes. Made anew rather than cleared, so
+         ;; a second START-SERVER in one image cannot inherit a previous
+         ;; run's counts.
+         (setf census (make-array workers :initial-element nil))
          ;; A new run before *SHUTDOWN* is cleared, so no worker of an
          ;; earlier run ever sees the flag clear while its run is still the
          ;; current one: see *RUN-GENERATION*. Under *RUN-LOCK*, and in
          ;; the same step as the start stops being pending, so that a run
          ;; ending meanwhile finds it pending or begun, never neither.
+         ;;
+         ;; The run's own GENERATION is taken, and its CENSUS put in place,
+         ;; in the same step. Read back from the globals afterwards, either
+         ;; could be a later start's that became a run in between: this run
+         ;; would then take that run's generation for its own, and neither
+         ;; would see itself replaced, both serving.
          (sb-thread:with-mutex (*run-lock*)
            (setf *run-generation* (1+ *run-generation*)
+                 generation *run-generation*
+                 *connection-census* census
                  *shutdown* nil
                  *starts-pending* (remove token *starts-pending*))))
     ;; Refused, by the claim, the look or the bind; or, once begun, a
     ;; token already taken away.
     (sb-thread:with-mutex (*run-lock*)
       (setf *starts-pending* (remove token *starts-pending*))))
-  ;; Sized here, before any worker exists, because a worker's slot index is
-  ;; its id and the vector has to be there when the first tick publishes.
-  ;; Replaced rather than cleared, so a second START-SERVER in one image
-  ;; cannot inherit a previous run's counts.
-  (setf *connection-census* (make-array workers :initial-element nil))
   ;; For the run, SIGPIPE is ignored, so that a write to a peer that has
   ;; gone returns EPIPE, and SIGTERM sets *SHUTDOWN*, as Ctrl-C does.
   ;;
@@ -3950,8 +3961,6 @@
                   ;; partial list in THREADS still covers workers 0..N-1 so
                   ;; the drain cleanup can signal and join them.
                   (let ((threads nil)
-                        (generation *run-generation*)
-                        (census *connection-census*)
                         ;; When the claim was last asked for again, and
                         ;; whether that asking could not be made: see
                         ;; RETAKE-PORT-CLAIM.
