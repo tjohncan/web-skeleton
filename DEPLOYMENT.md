@@ -267,17 +267,16 @@ logs that it has. A server started the
 plain way after that is refused again.
 
 A stopping server accepts nothing more once it has been told to stop, and
-closes its listeners as its drain begins, which a worker idle in its
-event loop comes to within `*worker-wake-interval*` of the stop. New
-connections then go to the new server while the old one finishes what
-it was already sending. A connection the kernel completed into an old
-listener's queue before that is reset when the listener closes, unless
-`net.ipv4.tcp_migrate_req` is 1 (Linux 5.14 and later): then the kernel
-hands it to the new server's listener, and every connection that arrives
-once the old server has been told to stop is served by the new one.
-Without it, an idle worker's first connection after the stop is
-typically lost that way. A request the old server had accepted and not
-yet read in full is closed, as at any shutdown.
+closes its listeners as its drain begins. SIGTERM and Ctrl-C wake every
+worker to do so at once, an idle one too, so the listeners close within
+moments of the stop. New connections then go to the new server while the
+old one finishes what it was already sending. A connection the kernel
+completed into an old listener's queue before it closed is reset as it
+closes, unless `net.ipv4.tcp_migrate_req` is 1 (Linux 5.14 and later):
+then the kernel hands it to the new server's listener, and every
+connection that arrives once the old server has been told to stop is
+served by the new one. A request the old server had accepted and not yet
+read in full is closed, as at any shutdown.
 
 A plain start during a handover is refused, since the new server
 listens. With no other server on the port, one made once the old
@@ -1716,15 +1715,18 @@ bad WebSocket frame and a refused connection are each a kind.
 
 An error that escapes a handler is logged the same way, a kind to each
 condition type, so a flood of one error leaves the first of another to
-show. A handler that raises on what a client sends is a handler a
-client can make raise as often as it likes. Every such request is still
-answered 500 and counted in the census. The log shows the first of the
-minute, and what the same condition type raises later in it, in another
-place or with another message, is counted and not shown: errors
-signalled with `(error "...")` are all one type. The count names the
-type, as `handler-error (simple-error): 4 more lines held back in the
-last 60 seconds`. While developing, when the same error raised again is
-the line you are looking for:
+show. An error signalled with a format string, `(error "user ~a not
+found" id)` say, is a `simple-error` whatever the string, so its kind is
+the string as well, and an error raised in one place does not hide one
+raised in another. A handler that raises on what a client sends is a
+handler a client can make raise as often as it likes, and a string can
+be built from what it sent, so a worker keeps eight strings of a type
+at most in a minute, and the lines of any more count under the type
+alone. Every such request is still answered 500 and counted in the
+census. The count names the kind, as `handler-error (simple-error user
+~a not found): 4 more lines held back in the last 60 seconds`. While
+developing, when the same error raised again is the line you are
+looking for:
 
 ```lisp
 (setf *throttle-handler-errors* nil)   ; log every one
@@ -1901,7 +1903,9 @@ function above does on every call.
 A `start-server` that a later one in the same image replaces returns as
 soon as its workers have stopped, and runs no hooks. Its hooks, and
 those registered for the later run, run at the later run's end, after
-its own drain.
+its own drain. So do those of a run still ending, its drain under way,
+when a later `start-server` is called, or at the end of the next run
+when that call is refused.
 
 ### Concurrent store
 
@@ -1961,12 +1965,12 @@ an error at `make-store` time rather than silently skipping the reaper.
 The reaper sleeps between sweeps and costs nothing while it waits. It
 stops when the `start-server` run it was made before or during ends,
 since that run consumes the hook, or, for a run that a later
-`start-server` replaces, when the later run ends. A store made once at
-load time, as above, and used across several runs in one image (a
-server restarted at the REPL) reaps during the first only; make it in
-the function that starts the server when that matters.
-`stop-store-reaper` stops one sooner, for a store the application
-retires, and lets the store be collected.
+`start-server` replaces or is called while it drains, when the later
+run ends. A store made once at load time, as above, and used across
+several runs in one image (a server restarted at the REPL) reaps during
+the first only; make it in the function that starts the server when
+that matters. `stop-store-reaper` stops one sooner, for a store the
+application retires, and lets the store be collected.
 
 Two locking hazards to know about:
 

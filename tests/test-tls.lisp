@@ -18,6 +18,7 @@
         (run-tests
           (test-tls-registration)
           (test-ssl-ctx-init)
+          (test-ssl-ctx-a-saved-image-starts-without-it)
           (test-tls-client-ssl)
           (test-tls-end-to-end)
           (test-tls-a-failed-handshake-says-why)
@@ -2251,3 +2252,54 @@ openssl x509 -req -in right.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out ri
                       0 (sb-sys:int-sap 0))
            (error (e) (format nil "error: ~a" e)))
          (symbol-value (tls-sym "+TLS1-2-VERSION+"))))
+
+(defun test-ssl-ctx-a-saved-image-starts-without-it ()
+  "A process started from a saved image does not take the SSL_CTX it was
+   saved with for its own. FORGET-SSL-CTX is on SBCL's init hooks, which
+   such a process runs as it starts; called here as it would call it, it
+   leaves the process with no context, and the next use makes another,
+   which an SSL is made on. Taken for its own instead, the context is an
+   address in the process that saved the image, and SSL_new on it there
+   faults. Not on the save hooks, which SBCL runs before it refuses a save
+   with other threads running. What is on the save hooks only puts it at
+   the head of the init hooks, ahead of a hook an application pushed after
+   loading the framework, which SBCL would run first and which may make an
+   HTTPS fetch: called here, on a list with such a hook ahead of it, it
+   moves it to the head.
+
+   The context let go of here is this process's, and freed: an SSL still
+   made from it holds a reference of its own."
+  (format t "~%SSL context: a saved image starts without it~%")
+  (check "forgetting the context is on the init hooks, not the save hooks"
+         (list (and (member (tls-sym "FORGET-SSL-CTX") sb-ext:*init-hooks*) t)
+               (and (member (tls-sym "FORGET-SSL-CTX") sb-ext:*save-hooks*) t))
+         '(t nil))
+  (check "at the save, it is put ahead of a hook an application pushed later"
+         (list (and (member (tls-sym "FORGET-SSL-CTX-FIRST") sb-ext:*save-hooks*) t)
+               ;; Set and put back, not bound: SBCL makes it a global.
+               (let ((saved sb-ext:*init-hooks*))
+                 (unwind-protect
+                      (progn
+                        (setf sb-ext:*init-hooks*
+                              (list 'an-application-hook
+                                    (tls-sym "FORGET-SSL-CTX")))
+                        (funcall (tls-sym "FORGET-SSL-CTX-FIRST"))
+                        (copy-list sb-ext:*init-hooks*))
+                   (setf sb-ext:*init-hooks* saved))))
+         (list t (list (tls-sym "FORGET-SSL-CTX") 'an-application-hook)))
+  (let ((old (funcall (tls-sym "ENSURE-SSL-CTX"))))
+    (funcall (tls-sym "FORGET-SSL-CTX"))
+    (check "the process is left with no context"
+           (symbol-value (tls-sym "*SSL-CTX*"))
+           nil)
+    (check "the next use makes another, and an SSL is made on it"
+           (handler-case
+               (let ((ssl (funcall (tls-sym "%SSL-NEW")
+                                   (funcall (tls-sym "ENSURE-SSL-CTX")))))
+                 (prog1 (not (sb-sys:sap= (sb-alien:alien-sap ssl)
+                                          (sb-sys:int-sap 0)))
+                   (funcall (tls-sym "%SSL-FREE") ssl)))
+             (error (e) (format nil "error: ~a" e)))
+           t)
+    (unless (eq old (symbol-value (tls-sym "*SSL-CTX*")))
+      (funcall (tls-sym "%SSL-CTX-FREE") old))))

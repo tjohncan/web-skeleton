@@ -174,6 +174,16 @@
   "shutdown(2)'s HOW for the write side alone: the peer reads a FIN after
    whatever was already written, and the read side stays open.")
 
+(sb-alien:define-alien-routine ("eventfd" %eventfd) sb-alien:int
+  (initval sb-alien:unsigned-int)
+  (flags sb-alien:int))
+
+(defconstant +efd-cloexec+ #x80000
+  "eventfd(2)'s EFD_CLOEXEC, which has O_CLOEXEC's value.")
+
+(defconstant +efd-nonblock+ #o4000
+  "eventfd(2)'s EFD_NONBLOCK, which has O_NONBLOCK's value.")
+
 (sb-alien:define-alien-routine ("poll" %poll) sb-alien:int
   (fds (sb-alien:* t))
   (nfds sb-alien:unsigned-long)

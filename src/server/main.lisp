@@ -420,10 +420,11 @@
    time alone: the bytes are the client's to send, so draining them costs
    what receiving them would have.
 
-   Not at shutdown. The drain closes a connection once what it was owed
-   has gone out, the 1001 it sends each WebSocket included, and waits on
-   no client for the rest: see DRAIN-PENDING-WRITES. A client in the
-   middle of a send when the server stops can meet a reset there.")
+   At shutdown too. The drain lets a linger end, the one after the 1001
+   it sends each WebSocket included, so a client in the middle of a send
+   when the server stops reads the close and then a FIN: see
+   DRAIN-PENDING-WRITES. A client that never closes holds the drain for
+   this long, within *DRAIN-TIMEOUT*.")
 
 (defparameter *ws-idle-timeout* 86400
   "Seconds before an inactive WebSocket connection is closed. 0 to disable.
@@ -892,6 +893,32 @@
    *WORKER-GENERATION*, and WORKER-STOPPING-P stops it once a later run has
    begun.")
 
+(sb-ext:defglobal *starts-pending* nil
+  "The START-SERVER calls in this image that are past their checks and not
+   yet a run, a token for each: taking the port's claim, looking at the
+   port, binding the first listener. Changed under *RUN-LOCK*. A token
+   rather than a count, so that a start's cleanup can take its own away
+   whether or not an interrupt let it be put there.
+
+   A run that ends while a start is pending leaves the shutdown hooks to
+   it, as a run a later one replaces does: see START-SERVER's cleanup. On
+   the same port, a later start can wait up to a second for this run's
+   claim, which the run lets go of only after its hooks, so a run that
+   ended in that second would otherwise run every hook, the later run's
+   among them, and the later run would serve with its own already run.")
+
+(sb-ext:defglobal *run-lock* (sb-thread:make-mutex :name "start-server runs")
+  "Held while a start becomes a run, moving *RUN-GENERATION* on, taking
+   it as the run's own, putting the run's census in place and clearing
+   *SHUTDOWN*, or gives up before it does; and while a run that is ending
+   decides whether *SHUTDOWN* and the shutdown hooks are still its own. A
+   run that set *SHUTDOWN* just after a later run had cleared it would
+   stop the later run.
+
+   Held for a few assignments at a time, and never across I/O or a log
+   line, since START-SERVER takes it between binding its first listener
+   and the cleanup that would close it.")
+
 (defvar *worker-generation* nil
   "The run this worker thread belongs to: the *RUN-GENERATION* START-SERVER
    gave it, bound by the thread START-SERVER spawns, outside RUN-WORKER's
@@ -904,6 +931,114 @@
       (and *worker-generation*
            (/= *worker-generation* *run-generation*))))
 
+(sb-ext:defglobal *stop-wake-fd* nil
+  "An eventfd that every worker watches, and every START-SERVER's wait,
+   written to by WAKE-FOR-STOP so that a stop reaches each at once:
+   SIGTERM, a run's wait ending, and a later run beginning. NIL until the
+   first START-SERVER in the image makes it, or when it could not be
+   made, and each then notices a stop at its next wake, within
+   *WORKER-WAKE-INTERVAL*.
+
+   Without it a worker idle in epoll_wait notices *SHUTDOWN*, a flag, only
+   when *WORKER-WAKE-INTERVAL* runs out, and until then its listener stays
+   in the port's SO_REUSEPORT group. The kernel goes on handing it
+   connections, and its drain resets them when it closes the listener: in
+   a handover, one for each idle worker of the old server, which the new
+   server beside it would have served. And START-SERVER's wait, asleep for
+   the same interval, returns up to that long after the stop, which a
+   restart that stops the old process before starting the new one spends
+   with nothing listening.
+
+   Kept open for the image's life, so that a write cannot land on a
+   descriptor closed and given to something else. A process started from
+   a saved image has none of the image's descriptors, and the number
+   would name whatever that process opened in its place, or nothing, so
+   FORGET-STOP-WAKE-FD lets go of it as that process starts.
+
+   Never read: each watcher has it edge-triggered in an epoll set of its
+   own, so each write wakes each watcher once, and one whose run has not
+   stopped goes back to waiting. Readable from its first write on, it
+   also wakes a watcher once as the watcher adds it.")
+
+(defun ensure-stop-wake-fd ()
+  "Make *STOP-WAKE-FD* unless it has been made, and answer it, or NIL
+   when eventfd(2) refuses, which is logged. Takes no lock: two starts at
+   once may each make one, and the one that finds the other's in place
+   closes its own."
+  (or *stop-wake-fd*
+      (let ((fd (%eventfd 0 (logior +efd-cloexec+ +efd-nonblock+))))
+        (cond ((< fd 0)
+               (log-warn "no eventfd to wake the workers when a stop is ~
+                          asked for (~a): each notices it at its next ~
+                          wake, within *worker-wake-interval*"
+                         (errno-string (get-errno)))
+               nil)
+              ((null (sb-ext:compare-and-swap
+                      (symbol-value '*stop-wake-fd*) nil fd))
+               fd)
+              (t
+               (%close fd)
+               *stop-wake-fd*)))))
+
+(defun forget-stop-wake-fd ()
+  "Leave this process without *STOP-WAKE-FD*, so that its first
+   START-SERVER makes it an eventfd of its own. On SB-EXT:*INIT-HOOKS*,
+   which a process started from a saved image runs as it starts: the
+   number it was saved with names a descriptor of the process that saved
+   it, and here whatever was opened in its place, or nothing. Let go of,
+   not closed, since here it is not the eventfd's to close.
+
+   Not on SB-EXT:*SAVE-HOOKS*: SBCL runs those before it refuses a save
+   with other threads running, and a server running on would be left
+   without its wake-ups."
+  (setf *stop-wake-fd* nil))
+
+(pushnew 'forget-stop-wake-fd sb-ext:*init-hooks*)
+
+(defun forget-stop-wake-fd-first ()
+  "Put FORGET-STOP-WAKE-FD at the head of SB-EXT:*INIT-HOOKS*, so that a
+   process started from the saved image runs it before any hook an
+   application added after loading the framework. SBCL runs the hooks in
+   their order on the list, and a hook pushed later is nearer its head:
+   one that starts a server would otherwise take the number the image was
+   saved with for its eventfd. On SB-EXT:*SAVE-HOOKS*. It only reorders
+   the list, so a save SBCL refuses changes nothing that matters."
+  (setf sb-ext:*init-hooks*
+        (cons 'forget-stop-wake-fd
+              (remove 'forget-stop-wake-fd sb-ext:*init-hooks*))))
+
+(pushnew 'forget-stop-wake-fd-first sb-ext:*save-hooks*)
+
+(defun watch-stop-wake (epoll-fd who)
+  "Add *STOP-WAKE-FD* to EPOLL-FD, edge-triggered, so that a stop ends
+   WHO's epoll_wait at once, and answer true; or NIL when there is no
+   eventfd, or when epoll_ctl refuses it, which is logged. WHO goes on
+   without it then, and notices a stop at its next wake, within
+   *WORKER-WAKE-INTERVAL*, as when there is no eventfd."
+  (let ((wake *stop-wake-fd*))
+    (when wake
+      (handler-case
+          (progn (epoll-add epoll-fd wake (logior +epollin+ +epollet+))
+                 t)
+        (error (e)
+          (log-warn "~a cannot watch fd ~d, the eventfd a stop wakes it ~
+                     by (~a): it notices a stop at its next wake, within ~
+                     *worker-wake-interval*"
+                    who wake e)
+          nil)))))
+
+(defun wake-for-stop ()
+  "End every worker's epoll_wait in the image at once, and every
+   START-SERVER's wait, through *STOP-WAKE-FD*, so each looks at whether
+   its run has stopped now rather than at its next wake. Takes no lock, so
+   the SIGTERM handler can call it, and its write cannot block, the
+   eventfd being nonblocking."
+  (let ((fd *stop-wake-fd*))
+    (when fd
+      (sb-alien:with-alien ((one (sb-alien:unsigned 64) 1))
+        (%write fd (sb-alien:alien-sap (sb-alien:addr one)) 8))))
+  nil)
+
 (defparameter *drain-timeout* 5
   "Seconds to wait for connections to drain during graceful shutdown.
    Whole seconds: added to the clock, a fraction would turn the deadline
@@ -912,8 +1047,8 @@
 
 (defparameter *worker-wake-interval* 1
   "Seconds a worker's event loop may sleep in epoll_wait before waking to
-   do periodic work, and the interval between shutdown-signal checks in
-   the main thread's wait loop.
+   do periodic work, and the longest START-SERVER's wait goes between its
+   looks at its run.
 
    This is the floor under everything periodic. A worker with no I/O is
    asleep in the kernel, so nothing that rides the event loop can happen
@@ -921,10 +1056,14 @@
    work prompt, and the cost is one syscall return per worker per
    interval.
 
-   Default 1 second balances wake-up overhead against shutdown
-   responsiveness. Test harnesses bind this to a small value (e.g. 0.05)
-   so teardown doesn't wait a full second per call. Float accepted —
-   the worker converts to ms for epoll_wait.
+   Default 1 second balances wake-up overhead against how soon a run
+   notices *SHUTDOWN* set directly, which only these wakes look at. A
+   stop asked for by SIGTERM, by Ctrl-C or by a later START-SERVER does
+   not wait on that: it wakes the workers and the wait at once whatever
+   this is (*STOP-WAKE-FD*). Test harnesses, which stop a server by
+   setting the flag, bind this to a small value (e.g. 0.05) so teardown
+   doesn't wait a full second per call. Float accepted — the worker
+   converts to ms for epoll_wait.
 
    It does not set the periodic-maintenance cadence, but it bounds it.
    RUN-EVENT-LOOP gates the idle sweep and the census publish on a
@@ -934,6 +1073,36 @@
    sets it to 0.05 and the sweep still runs at 1 Hz. Raising it past a
    second does the opposite for a worker with no traffic to wake it: the
    sweep, the publish and the ping all wait out the full interval.")
+
+(defun make-stop-waiter ()
+  "An epoll set watching *STOP-WAKE-FD*, so that START-SERVER's wait ends
+   at a stop as a worker's epoll_wait does; or NIL when there is no
+   eventfd, or the set cannot be made or made to watch it, which is
+   logged, and the wait then sleeps."
+  (when *stop-wake-fd*
+    (let ((epoll-fd (handler-case (epoll-create)
+                      (error (e)
+                        (log-warn "start-server's wait has no epoll set to ~
+                                   watch the eventfd a stop wakes it by ~
+                                   (~a): it notices a stop within ~
+                                   *worker-wake-interval*"
+                                  e)
+                        nil))))
+      (when epoll-fd
+        (if (watch-stop-wake epoll-fd "start-server's wait")
+            epoll-fd
+            (progn (%close epoll-fd) nil))))))
+
+(defun await-stop (waiter event-buf)
+  "Wait until a stop's wake-up reaches WAITER, an epoll set from
+   MAKE-STOP-WAITER, or *WORKER-WAKE-INTERVAL* has passed, whichever is
+   first; with no WAITER, sleep the interval. EVENT-BUF holds one event."
+  (if waiter
+      ;; Converted as a worker's loop converts it.
+      (epoll-wait waiter event-buf 1
+                  (max 10 (round (* *worker-wake-interval* 1000))))
+      (sleep *worker-wake-interval*))
+  nil)
 
 (defconstant +max-events+ 64
   "Maximum events to process per epoll_wait call. Internal — not a
@@ -973,7 +1142,10 @@
    during: the run that fires the hooks consumes them, so a second
    START-SERVER in the same image runs only the hooks registered since.
    A run that a later START-SERVER replaces fires none: its hooks run at
-   the end of the run that replaced it."
+   the end of the run that replaced it. So does a run still ending, its
+   drain under way, when a later START-SERVER is called: the hooks, those
+   registered for the later run among them, run at that run's end, or at
+   the end of the next run when the later call is refused."
   (sb-thread:with-mutex (*shutdown-hooks-lock*)
     (push fn *shutdown-hooks*))
   fn)
@@ -987,20 +1159,24 @@
     (setf *shutdown-hooks* (delete fn *shutdown-hooks* :count 1)))
   nil)
 
-(defun run-shutdown-hooks ()
-  "Invoke each registered cleanup hook in LIFO order, catching errors.
-   Called from START-SERVER's unwind-protect — do not call directly.
-   Takes the list and empties it under the mutex before iterating, so the
-   hooks are this run's and no later one's, and a hook that registers
-   another leaves it for the next run rather than in the list being
-   walked."
-  (let ((hooks (sb-thread:with-mutex (*shutdown-hooks-lock*)
-                 (shiftf *shutdown-hooks* nil))))
-    (dolist (fn hooks)
-      (handler-case (funcall fn)
-        ;; SERIOUS-CONDITION, not ERROR: see HANDLE-CLIENT-READ's last catch.
-        (serious-condition (e)
-          (log-error "shutdown hook error: ~a" e))))))
+(defun take-shutdown-hooks ()
+  "Empty the registered cleanup hooks, under the mutex, and answer them,
+   head first as RUN-SHUTDOWN-HOOKS calls them."
+  (sb-thread:with-mutex (*shutdown-hooks-lock*)
+    (shiftf *shutdown-hooks* nil)))
+
+(defun run-shutdown-hooks (&optional (hooks (take-shutdown-hooks)))
+  "Invoke each of HOOKS in LIFO order, catching errors: by default every
+   registered cleanup hook, taken off the list. Called from START-SERVER's
+   unwind-protect — do not call directly. The list is taken and emptied
+   before any hook runs, so the hooks are this run's and no later one's,
+   and a hook that registers another leaves it for the next run rather
+   than in the list being walked."
+  (dolist (fn hooks)
+    (handler-case (funcall fn)
+      ;; SERIOUS-CONDITION, not ERROR: see HANDLE-CLIENT-READ's last catch.
+      (serious-condition (e)
+        (log-error "shutdown hook error: ~a" e)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Request dispatch
@@ -1302,7 +1478,8 @@
    :LINGERING is a state of its own so no worker waits: HANDLE-CLIENT-READ
    discards on each readable event and closes at the client's FIN, and
    the idle sweep closes what outlives *LINGER-TIMEOUT*, measured from
-   here — the bytes discarded do not extend it."
+   here — the bytes discarded do not extend it. During a shutdown's drain,
+   DRAIN-PENDING-WRITES does both."
   (unless (zerop (%shutdown (connection-fd conn) +shut-wr+))
     ;; The peer is already gone, or the socket is: nothing to linger for.
     (close-connection conn epoll-fd)
@@ -1456,14 +1633,14 @@
              ;; reads a truncated chunked body, which is exactly what
              ;; happened, and a terminator would claim a complete response
              ;; the app never finished sending. The app hears :SHUTDOWN.
-             ;;
-             ;; A lingering close is cut short the same way. What that
-             ;; connection was owed has gone out, and the linger is a wait
-             ;; for its client to finish sending, which a server that is
-             ;; stopping does not make.
-             ((:read-http :read-body :sending-100-continue :awaiting :streaming
-               :lingering)
+             ((:read-http :read-body :sending-100-continue :awaiting :streaming)
               (close-connection conn epoll-fd :shutdown))
+             ;; A lingering close is let end. What the connection was owed
+             ;; has gone out, and its client, perhaps still sending, is to
+             ;; read it and then a FIN, not a reset: DRAIN-PENDING-WRITES
+             ;; reads and discards for it, and closes it at the client's
+             ;; FIN or once *LINGER-TIMEOUT* has passed.
+             (:lingering)
              (:websocket
               ;; Must not clobber an in-flight write. The race:
               ;; ping-ws-connections queued a 2-byte ping whose
@@ -1476,18 +1653,24 @@
               ;; interprets the close frame's FIN+opcode byte as
               ;; the ping's length, then waits forever. Same
               ;; discipline ping-ws-connections itself uses
-              ;; (queue only when nothing is in flight). If a
-              ;; write IS in flight, transition to :closing and
-              ;; let handle-client-write tear the connection
-              ;; down after the partial write finishes — the
-              ;; peer sees a truncated frame rather than a
-              ;; corrupt one.
+              ;; (queue only when nothing is in flight). With a
+              ;; write in flight, the 1001 is appended behind it
+              ;; instead, and goes out after it.
               ;; Pending counts the append queue as well as the head,
               ;; so a connection with frames stacked behind the one in
               ;; flight takes the same branch rather than having the
               ;; close frame overwrite the head out from under them.
               (cond
                 ((plusp (connection-write-pending conn))
+                 ;; Behind what is queued, as the server's other closes
+                 ;; of a WebSocket with frames pending are queued: every
+                 ;; frame goes out whole, the 1001 after them, and
+                 ;; :CLOSING lingers once it has. A client whose frames
+                 ;; are answered almost always has one pending, so it is
+                 ;; most such clients' 1001. Refused at
+                 ;; *MAX-WRITE-BACKLOG*, the connection closes after what
+                 ;; is queued, without one.
+                 (connection-append-write conn (build-ws-close 1001))
                  (setf (connection-state conn) :closing))
                 (t
                  (connection-queue-write conn (build-ws-close 1001))
@@ -1523,8 +1706,9 @@
     (drain-pending-writes epoll-fd event-buf #'wind-down)))
 
 (defun drain-pending-writes (epoll-fd event-buf wind-down)
-  "Phase 2 of DRAIN-CONNECTIONS: flush what phase 1 let finish, until the
-   table is empty or *DRAIN-TIMEOUT* runs out.
+  "Phase 2 of DRAIN-CONNECTIONS: flush what phase 1 let finish, and let a
+   lingering close end, until the table is empty or *DRAIN-TIMEOUT* runs
+   out.
 
    A write that completes can move a connection on rather than close it:
    a 101 becomes :WEBSOCKET, which clears the close-after mark the drain
@@ -1533,10 +1717,16 @@
    1001 like every other, rather than sitting until the deadline.
 
    One that lands in :LINGERING, its response or its close frame gone
-   out, is closed there and then. Only writes are dispatched here, so
-   nothing would read and discard what its client still sends, and the
-   drain does not wait on a client for that."
-  (let ((deadline (+ (monotonic-seconds) *drain-timeout*)))
+   out, lingers here as it would anywhere else: what its client still
+   sends is read and discarded, through HANDLE-CLIENT-READ as in the event
+   loop, and it is closed at the client's FIN or reset, or by
+   CLOSE-OVERDUE-LINGERS once *LINGER-TIMEOUT* has passed. So the 1001
+   a WebSocket's client is sent at a stop is followed by a FIN, and not by
+   a reset, even while the client is still sending. A client that never
+   closes holds the drain for *LINGER-TIMEOUT*."
+  (let ((deadline (+ (monotonic-seconds) *drain-timeout*))
+        ;; The second CLOSE-OVERDUE-LINGERS last looked in.
+        (lingers-looked -1))
     (loop
       (when (zerop (hash-table-count *connections*))
         (log-info "all connections drained")
@@ -1552,6 +1742,21 @@
                         (conn (lookup-connection fd)))
                    (when conn
                      (cond
+                       ;; Read before hearing a hang-up, as the event loop
+                       ;; does, so that bytes arriving with the client's
+                       ;; FIN are read and not reset by the close. Read
+                       ;; through HANDLE-CLIENT-READ, as the event loop
+                       ;; reads, whose catch takes a client's reset for the
+                       ;; client gone and closes its connection: raised out
+                       ;; of the drain instead, it would end the worker's
+                       ;; drain, and every other connection on it with it.
+                       ((eq (connection-state conn) :lingering)
+                        (when (logtest flags +epollin+)
+                          (handle-client-read conn epoll-fd nil nil))
+                        (when (and (eq (lookup-connection fd) conn)
+                                   (or (logtest flags +epollerr+)
+                                       (logtest flags +epollhup+)))
+                          (close-connection conn epoll-fd)))
                        ((or (logtest flags +epollerr+)
                             (logtest flags +epollhup+))
                         (close-connection conn epoll-fd))
@@ -1562,8 +1767,29 @@
                                            '(:read-http :read-body
                                              :sending-100-continue
                                              :awaiting :streaming
-                                             :websocket :lingering)))
-                          (funcall wind-down conn)))))))))))
+                                             :websocket)))
+                          (funcall wind-down conn))))))))
+      ;; Once a second, as the event loop's idle sweep looks: the clock
+      ;; moves in whole seconds, so a look within the same one finds
+      ;; nothing new, and it walks every connection the worker holds.
+      (let ((now (monotonic-seconds)))
+        (unless (= now lingers-looked)
+          (setf lingers-looked now)
+          (close-overdue-lingers epoll-fd now))))))
+
+(defun close-overdue-lingers (epoll-fd now)
+  "Close each :LINGERING connection whose *LINGER-TIMEOUT* has passed at
+   NOW, judged as SWEEP-IDLE-CONNECTIONS judges it: for the drain, which
+   lets a linger end and runs no sweep."
+  (let ((due nil))
+    (maphash (lambda (fd conn)
+               (declare (ignore fd))
+               (when (and (eq (connection-state conn) :lingering)
+                          (eq (inbound-overdue conn now) :idle))
+                 (push conn due)))
+             *connections*)
+    (dolist (conn due)
+      (close-connection conn epoll-fd :idle))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Handle readable event on a client fd
@@ -1914,9 +2140,10 @@
 
 (defparameter *throttle-handler-errors* t
   "Whether the line logged for an error that escapes a handler goes
-   through LOG-THROTTLED: the first of a condition type logged at once,
-   and after it at most one a minute on each worker, with a count of the
-   ones held back. NIL logs every one.
+   through LOG-THROTTLED: the first of a condition type, or of a format
+   control for an error signalled with one, logged at once, and after it
+   at most one a minute on each worker, with a count of the ones held
+   back (HANDLER-ERROR-KIND). NIL logs every one.
 
    On, because a handler that raises on what a client sends is a handler
    a client can make raise at will, one line a request, each of them
@@ -1926,18 +2153,56 @@
    Off suits development, where the same error raised again ten seconds
    after a change is the line being looked for.")
 
+(defconstant +handler-error-controls+ 8
+  "How many format controls of one condition type a worker throttles apart
+   in a minute: see HANDLER-ERROR-KIND.")
+
+(defun handler-error-kind (kind condition)
+  "The throttle kind LOG-HANDLER-ERROR logs CONDITION under: KIND and the
+   condition's type, and for a SIMPLE-CONDITION whose format control is a
+   string, the control too, cut to its first 60 characters. A copy of it:
+   the table keeps the kind as a key, and the application may change its
+   own string afterwards, a buffer it reuses say, which would leave the
+   entry where no lookup finds it, its count logged every second.
+
+   Errors signalled with a format string, (error \"user ~a not found\" id)
+   say, are all SIMPLE-ERROR, so by its type alone an error raised in one
+   place would hide one raised in another for as long as it recurred. The
+   control is the call site's: the same literal at every raise, however
+   the message it formats varies. It can also be a string built from what
+   a client sent, (error message) say, which a client could vary at will,
+   so a worker keeps at most +HANDLER-ERROR-CONTROLS+ controls of a type
+   in its table, those with a line in the last minute, and a further one
+   throttles under the type alone."
+  (let ((type (type-of condition))
+        (control (and (typep condition 'simple-condition)
+                      (simple-condition-format-control condition)))
+        (table *log-throttle*))
+    (if (not (and (stringp control) table))
+        (list kind type)
+        (let ((own (list kind type
+                         (subseq control 0 (min 60 (length control))))))
+          (if (or (nth-value 1 (gethash own table))
+                  (< (loop for key being the hash-keys of table
+                           count (and (consp key)
+                                      (cddr key)
+                                      (eq (first key) kind)
+                                      (equal (second key) type)))
+                     +handler-error-controls+))
+              own
+              (list kind type))))))
+
 (defun log-handler-error (kind condition format-string &rest args)
   "Log CONDITION, which escaped application code, at WARN.
 
-   Throttled by KIND and the condition's type together, so that a flood of
+   Throttled by KIND and the condition's type together, and by its format
+   control for a SIMPLE-CONDITION (HANDLER-ERROR-KIND), so that a flood of
    one error leaves the first of another to be logged: a client that can
    make a handler raise chooses how often, and should not get to choose
-   what else the log shows. By its type and not its text, because the
-   text can be the client's to vary, and a table keyed by it would grow
-   as a client pleased. Errors signalled with a bare format string are all
-   SIMPLE-ERROR, and throttle as one."
+   what else the log shows. Not by its text, which can be the client's to
+   vary, and a table keyed by it would grow as a client pleased."
   (if *throttle-handler-errors*
-      (apply #'log-throttled :warn (list kind (type-of condition))
+      (apply #'log-throttled :warn (handler-error-kind kind condition)
              format-string args)
       (apply #'log-warn format-string args)))
 
@@ -2737,12 +3002,23 @@
                         ;; only after a drain. Still NIL in the cleanup below
                         ;; means a condition is unwinding through it.
                         (loop-returned nil))
-                   (log-info "worker ~d started (epoll fd ~d)"
-                             worker-id epoll-fd)
-                   (epoll-add epoll-fd (socket-fd listener)
-                              (logior +epollin+ +epollet+))
+                   ;; Everything after EPOLL-CREATE is inside this, so that
+                   ;; a registration that raises closes the epoll fd on its
+                   ;; way out, rather than leaving it open behind a restart
+                   ;; that makes another.
                    (unwind-protect
                        (progn
+                         (log-info "worker ~d started (epoll fd ~d)"
+                                   worker-id epoll-fd)
+                         (epoll-add epoll-fd (socket-fd listener)
+                                    (logior +epollin+ +epollet+))
+                         ;; A stop's wake-up. Its event ends the epoll_wait
+                         ;; and finds no connection, and the loop comes round
+                         ;; to WORKER-STOPPING-P. See *STOP-WAKE-FD*. One that
+                         ;; cannot be watched is logged, and the worker
+                         ;; serves without it.
+                         (watch-stop-wake epoll-fd
+                                          (format nil "worker ~d" worker-id))
                          (run-event-loop listener epoll-fd handler ws-handler
                                          on-tick)
                          (setf loop-returned t))
@@ -3367,13 +3643,15 @@
 
 (defun hold-run-signals ()
   "Install the run's SIGTERM handler, which sets *SHUTDOWN* as Ctrl-C
-   does, and count the run among those holding it. Counted only once it
-   is installed, so a raise from the install leaves the count as it was."
+   does and wakes the workers and the run's wait to see it, and count the
+   run among those holding it. Counted only once it is installed, so a
+   raise from the install leaves the count as it was."
   (sb-thread:with-mutex (*signals-lock*)
     (sb-sys:enable-interrupt sb-unix:sigterm
                              (lambda (signal info context)
                                (declare (ignore signal info context))
-                               (setf *shutdown* t)))
+                               (setf *shutdown* t)
+                               (wake-for-stop)))
     (incf *runs-holding-sigterm*)))
 
 (defun release-run-signals ()
@@ -3418,7 +3696,8 @@
 (defun start-server (&key (host #(127 0 0 1)) (port 8081) (workers (cpu-count))
                           handler ws-handler body-handler on-listen on-tick
                           share-port
-                     &aux claim listener0 replaced)
+                     &aux claim listener0 (token (list :start))
+                          generation census)
   "Start the server with WORKERS event loops on HOST:PORT.
    HOST is a 4-byte IPv4 vector or a 16-byte IPv6 vector, and
    MAKE-TCP-LISTENER dispatches the socket family on its length. Default
@@ -3525,7 +3804,9 @@
    that run's workers stop, and its call lets go of its claim and
    returns. It leaves *SHUTDOWN*, the shutdown hooks and SIGTERM's
    handler to the later run, whose end runs the hooks after its own drain
-   and, once no run is left, puts SBCL's SIGTERM handler back."
+   and, once no run is left, puts SBCL's SIGTERM handler back. A run
+   already ending when a later call begins, its drain under way, leaves
+   *SHUTDOWN* and the hooks to that call the same way."
   (unless (and (integerp workers) (plusp workers))
     (error "start-server: :workers must be a positive integer, got ~a"
            workers))
@@ -3718,6 +3999,13 @@
                       (:positive-whole-seconds "a positive whole number of seconds")
                       (:count "an integer, 0 or more")
                       (:positive-count "a positive integer"))))
+  ;; Not a check: the eventfd a stop wakes the workers by, made before
+  ;; anything is taken. It is the image's, made by its first START-SERVER
+  ;; and kept, and refuses nothing, so a start refused below has nothing of
+  ;; it to undo; and made here, its making is not among what lies between
+  ;; the bind and the cleanup that would close the listener. See
+  ;; *STOP-WAKE-FD*.
+  (ensure-stop-wake-fd)
   ;; Twelfth and last, and the two that take something: the claim on PORT
   ;; and the first listener. Both come before anything changes, so a start
   ;; refused by either leaves everything as it was: an earlier run's
@@ -3744,90 +4032,119 @@
   ;;
   ;; CLAIM and LISTENER0 are the lambda list's &AUX: the cleanup that lets
   ;; go of them is this function's last, and has them in scope without one
-  ;; more level around everything between here and there. Between here and
-  ;; that cleanup's UNWIND-PROTECT are four assignments and nothing that
-  ;; waits. A thread ended in the middle of them leaves the claim and the
-  ;; listener to their sockets' finalizers, which close them at a
-  ;; collection.
-  (cond
-    ((zerop port)
-     (multiple-value-setq (listener0 claim) (make-claimed-listener host)))
-    (t
-     (setf claim (claim-port port))
-     ;; Held only by a start that goes on past a held claim, from its look
-     ;; through its bind: see TAKE-PORT-START.
-     (let ((starting nil))
-       (unwind-protect
-            (progn
-              ;; A socket listening where this server would bind refuses
-              ;; the start, whoever holds the claim; held where nothing
-              ;; listens, the claim refuses nothing, and the start goes on
-              ;; to take it once it is free. See the banner above
-              ;; CLAIM-PORT.
-              (cond
-                (share-port)
-                ((eq claim :held)
-                 (setf starting (take-port-start port))
-                 (multiple-value-bind (standing taken)
-                     (held-claim-standing host port)
-                   (case standing
-                     (:listening
-                      (error "start-server: port ~d is claimed by another ~
-                              web-skeleton server, in this process or ~
-                              another, and a socket listens where this one ~
-                              would bind, ~a. This one's bind would not ~
-                              fail, every listener setting SO_REUSEPORT: ~
-                              both would serve, the kernel dividing ~
-                              connections between them, with nothing in ~
-                              either log. Stop the other first, or pass ~
-                              :SHARE-PORT T to start beside it, as a process ~
-                              taking over from the one it replaces does."
-                             port (format-peer-addr host port)))
-                     (:taken
-                      (setf claim taken)))))
-                ;; The claim is this start's, or none could be had. A
-                ;; socket listening all the same takes no claim: a server
-                ;; between holders in a handover, one whose claim could
-                ;; not be attempted or that was built without it, or
-                ;; another program that sets SO_REUSEPORT.
-                ((eq (port-listened-p host port) t)
-                 (release-port-claim claim)
-                 (setf claim nil)
-                 (error "start-server: cannot listen on ~a: a socket already ~
-                         listens there (EADDRINUSE, to a bind without ~
-                         SO_REUSEPORT), and no web-skeleton server holds the ~
-                         port's claim: a server between holders, one that ~
-                         could not take the claim or was built without it, ~
-                         or another program. If it sets SO_REUSEPORT as this ~
-                         user, this one's bind would not fail, and both would ~
-                         serve the port, the kernel dividing connections ~
-                         between them. Stop it first, or pass :SHARE-PORT T ~
-                         to start beside it."
-                        (format-peer-addr host port))))
-              ;; A bind that is refused lets go of the claim on its way
-              ;; out, since the cleanup that otherwise would is not
-              ;; reached yet.
-              (let ((bound nil))
-                (unwind-protect
-                     (setf listener0 (make-first-listener host port)
-                           bound t)
-                  (unless bound
-                    (release-port-claim claim)))))
-         ;; Bound or refused, this start has decided, and the next such
-         ;; start may look.
-         (release-port-claim starting)))))
-  ;; From here the start changes things, and nothing below refuses it.
-  ;;
-  ;; A new run before *SHUTDOWN* is cleared, so no worker of an earlier run
-  ;; ever sees the flag clear while its run is still the current one: see
-  ;; *RUN-GENERATION*.
-  (setf *run-generation* (1+ *run-generation*))
-  (setf *shutdown* nil)
-  ;; Sized here, before any worker exists, because a worker's slot index is
-  ;; its id and the vector has to be there when the first tick publishes.
-  ;; Replaced rather than cleared, so a second START-SERVER in one image
-  ;; cannot inherit a previous run's counts.
-  (setf *connection-census* (make-array workers :initial-element nil))
+  ;; more level around everything between here and there. Between the bind
+  ;; and that cleanup's UNWIND-PROTECT are a few assignments, two steps of
+  ;; them under *RUN-LOCK*, and a write to the eventfd a stop wakes the
+  ;; workers by, which cannot block; nothing else waits, and no holder
+  ;; keeps that lock for more than a few assignments. A thread ended in
+  ;; the middle of them leaves the claim and the listener to their
+  ;; sockets' finalizers, which close them at a collection.
+  (unwind-protect
+       (progn
+         ;; This start is under way: a run that ends from here on leaves
+         ;; it the shutdown hooks. See *STARTS-PENDING*.
+         (sb-thread:with-mutex (*run-lock*)
+           (push token *starts-pending*))
+         (cond
+           ((zerop port)
+            (multiple-value-setq (listener0 claim) (make-claimed-listener host)))
+           (t
+            (setf claim (claim-port port))
+            ;; Held only by a start that goes on past a held claim, from its look
+            ;; through its bind: see TAKE-PORT-START.
+            (let ((starting nil))
+              (unwind-protect
+                   (progn
+                     ;; A socket listening where this server would bind refuses
+                     ;; the start, whoever holds the claim; held where nothing
+                     ;; listens, the claim refuses nothing, and the start goes on
+                     ;; to take it once it is free. See the banner above
+                     ;; CLAIM-PORT.
+                     (cond
+                       (share-port)
+                       ((eq claim :held)
+                        (setf starting (take-port-start port))
+                        (multiple-value-bind (standing taken)
+                            (held-claim-standing host port)
+                          (case standing
+                            (:listening
+                             (error "start-server: port ~d is claimed by another ~
+                                     web-skeleton server, in this process or ~
+                                     another, and a socket listens where this one ~
+                                     would bind, ~a. This one's bind would not ~
+                                     fail, every listener setting SO_REUSEPORT: ~
+                                     both would serve, the kernel dividing ~
+                                     connections between them, with nothing in ~
+                                     either log. Stop the other first, or pass ~
+                                     :SHARE-PORT T to start beside it, as a process ~
+                                     taking over from the one it replaces does."
+                                    port (format-peer-addr host port)))
+                            (:taken
+                             (setf claim taken)))))
+                       ;; The claim is this start's, or none could be had. A
+                       ;; socket listening all the same takes no claim: a server
+                       ;; between holders in a handover, one whose claim could
+                       ;; not be attempted or that was built without it, or
+                       ;; another program that sets SO_REUSEPORT.
+                       ((eq (port-listened-p host port) t)
+                        (release-port-claim claim)
+                        (setf claim nil)
+                        (error "start-server: cannot listen on ~a: a socket already ~
+                                listens there (EADDRINUSE, to a bind without ~
+                                SO_REUSEPORT), and no web-skeleton server holds the ~
+                                port's claim: a server between holders, one that ~
+                                could not take the claim or was built without it, ~
+                                or another program. If it sets SO_REUSEPORT as this ~
+                                user, this one's bind would not fail, and both would ~
+                                serve the port, the kernel dividing connections ~
+                                between them. Stop it first, or pass :SHARE-PORT T ~
+                                to start beside it."
+                               (format-peer-addr host port))))
+                     ;; A bind that is refused lets go of the claim on its way
+                     ;; out, since the cleanup that otherwise would is not
+                     ;; reached yet.
+                     (let ((bound nil))
+                       (unwind-protect
+                            (setf listener0 (make-first-listener host port)
+                                  bound t)
+                         (unless bound
+                           (release-port-claim claim)))))
+                ;; Bound or refused, this start has decided, and the next such
+                ;; start may look.
+                (release-port-claim starting)))))
+         ;; From here the start changes things, and nothing below refuses
+         ;; it.
+         ;;
+         ;; The run's census, sized here, before any worker exists, because
+         ;; a worker's slot index is its id and the vector has to be there
+         ;; when the first tick publishes. Made anew rather than cleared, so
+         ;; a second START-SERVER in one image cannot inherit a previous
+         ;; run's counts.
+         (setf census (make-array workers :initial-element nil))
+         ;; A new run before *SHUTDOWN* is cleared, so no worker of an
+         ;; earlier run ever sees the flag clear while its run is still the
+         ;; current one: see *RUN-GENERATION*. Under *RUN-LOCK*, and in
+         ;; the same step as the start stops being pending, so that a run
+         ;; ending meanwhile finds it pending or begun, never neither.
+         ;;
+         ;; The run's own GENERATION is taken, and its CENSUS put in place,
+         ;; in the same step. Read back from the globals afterwards, either
+         ;; could be a later start's that became a run in between: this run
+         ;; would then take that run's generation for its own, and neither
+         ;; would see itself replaced, both serving.
+         (sb-thread:with-mutex (*run-lock*)
+           (setf *run-generation* (1+ *run-generation*)
+                 generation *run-generation*
+                 *connection-census* census
+                 *shutdown* nil
+                 *starts-pending* (remove token *starts-pending*))))
+    ;; Refused, by the claim, the look or the bind; or, once begun, a
+    ;; token already taken away.
+    (sb-thread:with-mutex (*run-lock*)
+      (setf *starts-pending* (remove token *starts-pending*))))
+  ;; An earlier run's workers and its wait woken, to stop for this run now
+  ;; rather than each at its next wake. See *STOP-WAKE-FD*.
+  (wake-for-stop)
   ;; For the run, SIGPIPE is ignored, so that a write to a peer that has
   ;; gone returns EPIPE, and SIGTERM sets *SHUTDOWN*, as Ctrl-C does.
   ;;
@@ -3900,13 +4217,16 @@
                   ;; partial list in THREADS still covers workers 0..N-1 so
                   ;; the drain cleanup can signal and join them.
                   (let ((threads nil)
-                        (generation *run-generation*)
-                        (census *connection-census*)
                         ;; When the claim was last asked for again, and
                         ;; whether that asking could not be made: see
                         ;; RETAKE-PORT-CLAIM.
                         (claim-asked-at 0)
-                        (claim-failing nil))
+                        (claim-failing nil)
+                        ;; The epoll set the wait below watches for a
+                        ;; stop's wake-up, and where its event lands: see
+                        ;; AWAIT-STOP.
+                        (waiter nil)
+                        (wait-buf (make-epoll-event-buf 1)))
                     (unwind-protect
                          (progn
                            (dotimes (i workers)
@@ -3947,9 +4267,17 @@
                            ;; socket with nobody behind it. The listener is
                            ;; already accepting into its backlog either way.
                            (when on-listen (funcall on-listen port))
+                           (setf waiter (make-stop-waiter))
                            (handler-case
-                               ;; Main thread waits for interrupt or SIGTERM
-                               (loop (sleep *worker-wake-interval*)
+                               ;; Main thread waits for interrupt or SIGTERM,
+                               ;; or for a later run, each of which ends the
+                               ;; wait at once through WAITER, and otherwise
+                               ;; looks again each interval. A stop already
+                               ;; due, one asked for during :ON-LISTEN say,
+                               ;; is seen without waiting, WAITER or none.
+                               (loop (unless (or *shutdown*
+                                                 (/= generation *run-generation*))
+                                       (await-stop waiter wait-buf))
                                      ;; A later START-SERVER in this image
                                      ;; has begun a run, and this run's
                                      ;; workers stop for it. Nothing of
@@ -3959,7 +4287,7 @@
                                      ;; through a cleanup that leaves
                                      ;; *SHUTDOWN*, the shutdown hooks
                                      ;; and SIGTERM's handler to the
-                                     ;; later run: see REPLACED.
+                                     ;; later run.
                                      (when (/= generation *run-generation*)
                                        (log-info "port ~d: this run ends, ~
                                                   a later start-server in ~
@@ -3967,8 +4295,7 @@
                                                   one"
                                                  port)
                                        (release-port-claim claim)
-                                       (setf claim nil
-                                             replaced t)
+                                       (setf claim nil)
                                        (return))
                                      ;; Joined to another server's port,
                                      ;; this one takes the claim when that
@@ -3985,13 +4312,26 @@
                              (sb-sys:interactive-interrupt ()
                                (format t "~%")
                                (log-info "interrupted — shutting down"))))
+                      ;; The wait is over, and so is what it watched.
+                      (when waiter
+                        (%close (shiftf waiter nil)))
                       ;; Signal workers to drain and stop. Runs on normal
                       ;; exit, interactive-interrupt, AND a MAKE-THREAD
-                      ;; raise partway through the spawn loop. Not for a
-                      ;; replaced run: *SHUTDOWN* is the later run's, and
-                      ;; this run's workers stop for that run already.
-                      (unless replaced
-                        (setf *shutdown* t))
+                      ;; raise partway through the spawn loop. Not once a
+                      ;; later run has begun, whether it replaced this one
+                      ;; in the wait above or began after the wait had
+                      ;; ended: *SHUTDOWN* is the later run's, cleared as it
+                      ;; began, and this run's workers stop for that run
+                      ;; already. Under *RUN-LOCK*, where a start becomes a
+                      ;; run, so that the later run cannot clear the flag
+                      ;; between this look and this write.
+                      (sb-thread:with-mutex (*run-lock*)
+                        (when (= generation *run-generation*)
+                          (setf *shutdown* t)))
+                      ;; And the workers woken to see it, an idle one to
+                      ;; close its listener now rather than at its next
+                      ;; wake: see *STOP-WAKE-FD*.
+                      (wake-for-stop)
                       ;; A worker still inside a handler or a callback when
                       ;; its join gives up is still running, and is said to
                       ;; be, by name, rather than this returning under a
@@ -4018,11 +4358,25 @@
                         ;; cleanup before returning. Hooks own their own error
                         ;; handling — one raising hook cannot block the rest,
                         ;; cannot block the "stopped" log, and cannot prevent
-                        ;; START-SERVER from returning to its caller. A
-                        ;; replaced run leaves them to the later run, whose
+                        ;; START-SERVER from returning to its caller.
+                        ;;
+                        ;; A run that a later one has replaced, or that ends
+                        ;; after a later run has begun or while a later start
+                        ;; is pending, leaves them to the later run, whose
                         ;; own end runs them once its workers have drained.
-                        (unless replaced
-                          (run-shutdown-hooks))
+                        ;; They are that run's as much as this one's: an
+                        ;; application registers the hooks for a run before
+                        ;; calling START-SERVER, and on the same port the
+                        ;; later start waits for this run's claim, let go of
+                        ;; below, and would otherwise serve with its hooks
+                        ;; already run. Taken under *RUN-LOCK*, so that a
+                        ;; start becoming a run meanwhile is seen pending or
+                        ;; begun.
+                        (run-shutdown-hooks
+                         (sb-thread:with-mutex (*run-lock*)
+                           (when (and (= generation *run-generation*)
+                                      (null *starts-pending*))
+                             (take-shutdown-hooks))))
                         (if (zerop still-running)
                             (log-info "stopped")
                             (log-warn "stopped, with ~d worker~:p still running"
