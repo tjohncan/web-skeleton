@@ -5249,6 +5249,86 @@
                    (not (null (search "crashed" text))))
              '(3 nil)))))
 
+(defun test-harness-a-run-outlives-its-own-wait-failing ()
+  "START-SERVER serves on when an epoll_wait of its own fails, and stops
+   when told to. Its wait is on the thread that called it, where a condition
+   ends the server and everything it was serving, rather than one worker
+   for a second.
+
+   Stood in for by /dev/null's descriptor, which is no epoll set, as what
+   MAKE-STOP-WAITER answers. The failure is logged once: a wait made on it
+   again at every look fails again each time, and does not wait at all."
+  (format t "~%Harness: a run outlives its own wait failing~%")
+  (let ((saved-hooks web-skeleton::*shutdown-hooks*)
+        (saved-drain *drain-timeout*)
+        (saved-poll *worker-wake-interval*)
+        (saved-stream web-skeleton::*log-stream*)
+        (log (make-string-output-stream))
+        (port nil)
+        (up (sb-thread:make-semaphore))
+        (server nil))
+    (with-open-file (devnull "/dev/null")
+      (unwind-protect
+           (progn
+             ;; Global SETF: the workers read these from threads
+             ;; START-SERVER spawns.
+             (setf web-skeleton::*shutdown-hooks* nil
+                   web-skeleton::*shutdown* nil
+                   *drain-timeout* 1
+                   *worker-wake-interval* 0.05
+                   web-skeleton::*log-stream* log)
+             (sb-int:encapsulate 'web-skeleton::make-stop-waiter 'no-epoll-set
+                                 (lambda (f)
+                                   (declare (ignore f))
+                                   (sb-sys:fd-stream-fd devnull)))
+             (setf server
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (handler-case
+                          (progn (start-server
+                                  :host #(127 0 0 1) :port 0 :workers 2
+                                  :on-listen (lambda (p)
+                                               (setf port p)
+                                               (sb-thread:signal-semaphore up))
+                                  :handler (lambda (req)
+                                             (declare (ignore req))
+                                             (make-text-response 200 "served")))
+                                 :returned)
+                        (error () :raised)))
+                    :name "failed-wait"))
+             (check "failed wait: control, the server came up"
+                    (not (null (sb-thread:wait-on-semaphore up :timeout 10)))
+                    t)
+             (sleep 0.5)
+             (check "failed wait: every request is answered"
+                    (let ((*test-port* port))
+                      (loop repeat 10
+                            collect (ignore-errors
+                                     (test-http-request :get "/"))))
+                    (make-list 10 :initial-element 200))
+             (setf web-skeleton::*shutdown* t)
+             (check "failed wait: the run ends as any other once told to stop"
+                    (handler-case (sb-thread:join-thread server :timeout 3)
+                      (error () nil))
+                    :returned))
+        (sb-int:unencapsulate 'web-skeleton::make-stop-waiter 'no-epoll-set)
+        (setf web-skeleton::*shutdown* t)
+        (when server
+          (handler-case (sb-thread:join-thread server :timeout 10)
+            (error () (ignore-errors (sb-thread:terminate-thread server)))))
+        (setf web-skeleton::*shutdown-hooks* saved-hooks
+              *drain-timeout* saved-drain
+              *worker-wake-interval* saved-poll
+              web-skeleton::*log-stream* saved-stream)))
+    (let ((text (get-output-stream-string log)))
+      (check "failed wait: it is logged, once"
+             (loop with start = 0
+                   for at = (search "wait cannot be woken" text :start2 start)
+                   while at
+                   count t
+                   do (setf start (1+ at)))
+             1))))
+
 (defun test-harness-a-superseded-run-lets-go-of-its-claim ()
   "A START-SERVER whose run a later one in the image has replaced lets go
    of its port's claim, and stops asking for a claim it was waiting on.
@@ -12019,6 +12099,7 @@
     (test-harness-a-stop-closes-an-idle-workers-listener-at-once)
     (test-harness-a-stop-ends-start-servers-wait-at-once)
     (test-harness-workers-serve-when-the-stop-eventfd-cannot-be-watched)
+    (test-harness-a-run-outlives-its-own-wait-failing)
     (test-harness-a-superseded-run-lets-go-of-its-claim)
     (test-harness-a-drain-closes-its-listener-first)
     (test-harness-a-kernel-chosen-port-is-claimed-too)

@@ -964,7 +964,8 @@
     (sb-sys:with-pinned-objects (buf)
       (call-retrying-eintr
        (lambda ()
-         (let ((n (%read fd (sb-sys:vector-sap buf) len)))
+         (let ((n (retrying-efault (((sb-sys:vector-sap buf) len))
+                    (%read fd (sb-sys:vector-sap buf) len))))
            (cond
              ((> n 0) n)
              ((zerop n) :eof)

@@ -2765,6 +2765,15 @@ way. web-skeleton's own code, its TLS system and the demo have no store
 of the first shape. Code built on them with 2.2.9 should keep to the
 second, or be built with 2.2.10 or later.
 
+**On ARM64 before 2.3.11, a system call can fail with `EFAULT` on a
+perfectly good Lisp vector.** Those SBCLs write-protect pages of the heap
+after a garbage collection. A store from Lisp, or from a C library, lifts
+the protection unseen; the kernel writing there for a system call gets
+`EFAULT`. web-skeleton's own calls are made again when that happens. An
+application that has the kernel write into a Lisp vector itself, a
+`read` through `sb-posix` say, should store into the vector from Lisp and
+call again, or read into foreign memory. x86-64 is not affected.
+
 ### Clocks
 
 Every interval the framework measures is taken on a monotonic clock,

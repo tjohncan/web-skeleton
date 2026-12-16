@@ -1096,13 +1096,26 @@
 (defun await-stop (waiter event-buf)
   "Wait until a stop's wake-up reaches WAITER, an epoll set from
    MAKE-STOP-WAITER, or *WORKER-WAKE-INTERVAL* has passed, whichever is
-   first; with no WAITER, sleep the interval. EVENT-BUF holds one event."
-  (if waiter
-      ;; Converted as a worker's loop converts it.
-      (epoll-wait waiter event-buf 1
-                  (max 10 (round (* *worker-wake-interval* 1000))))
-      (sleep *worker-wake-interval*))
-  nil)
+   first; with no WAITER, sleep the interval. EVENT-BUF holds one event.
+
+   Answers the waiter for the next wait: WAITER, or NIL once an epoll_wait
+   on it has failed, which is logged. A worker whose epoll_wait fails
+   crashes and restarts, but this wait is what the whole run stands on, and
+   it can go on without being woken. The epoll set is left open then, since
+   the number may have been closed and reissued."
+  (handler-case
+      (progn
+        (if waiter
+            ;; Converted as a worker's loop converts it.
+            (epoll-wait waiter event-buf 1
+                        (max 10 (round (* *worker-wake-interval* 1000))))
+            (sleep *worker-wake-interval*))
+        waiter)
+    (epoll-wait-error (e)
+      (log-warn "start-server's wait cannot be woken by a stop (~a): it ~
+                 notices one within *worker-wake-interval*"
+                e)
+      nil)))
 
 (defconstant +max-events+ 64
   "Maximum events to process per epoll_wait call. Internal — not a
@@ -3265,8 +3278,10 @@
       (let ((buf (make-array +cpu-set-bytes+ :element-type '(unsigned-byte 8)
                                              :initial-element 0)))
         (sb-sys:with-pinned-objects (buf)
-          (when (zerop (%sched-getaffinity 0 +cpu-set-bytes+
-                                           (sb-sys:vector-sap buf)))
+          (when (zerop (retrying-efault (((sb-sys:vector-sap buf)
+                                          +cpu-set-bytes+))
+                         (%sched-getaffinity 0 +cpu-set-bytes+
+                                             (sb-sys:vector-sap buf))))
             (let ((n (count-set-bits buf)))
               (when (plusp n) n)))))
     (error () nil)))
@@ -4277,7 +4292,8 @@
                                ;; is seen without waiting, WAITER or none.
                                (loop (unless (or *shutdown*
                                                  (/= generation *run-generation*))
-                                       (await-stop waiter wait-buf))
+                                       (setf waiter
+                                             (await-stop waiter wait-buf)))
                                      ;; A later START-SERVER in this image
                                      ;; has begun a run, and this run's
                                      ;; workers stop for it. Nothing of

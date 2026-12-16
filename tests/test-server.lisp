@@ -2604,6 +2604,7 @@
                   (11 "EAGAIN" "Resource temporarily unavailable")
                   (12 "ENOMEM" "Cannot allocate memory")
                   (13 "EACCES" "Permission denied")
+                  (14 "EFAULT" "Bad address")
                   (17 "EEXIST" "File exists")
                   (22 "EINVAL" "Invalid argument")
                   (23 "ENFILE" "Too many open files in system")
@@ -2627,6 +2628,234 @@
              (list name text))))
   (check "errno: an unnamed one reads as its number"
          (web-skeleton::errno-string 200) "errno 200"))
+
+;;; ---------------------------------------------------------------------------
+;;; Lisp vectors the kernel writes
+;;; ---------------------------------------------------------------------------
+
+(defun %with-efaults (routine failures function)
+  "(VALUE CALLS) from FUNCTION, while the alien routine named ROUTINE fails
+   its first FAILURES calls with EFAULT: the calls are made, with an address
+   no process has in place of each one given, and the kernel refuses them."
+  (let ((calls 0))
+    (sb-int:encapsulate
+     routine 'efaults
+     (lambda (f &rest args)
+       (incf calls)
+       (apply f (if (<= calls failures)
+                    (substitute-if (sb-sys:int-sap 8)
+                                   #'sb-sys:system-area-pointer-p args)
+                    args))))
+    (unwind-protect
+         (let ((value (funcall function)))
+           (list value calls))
+      (sb-int:unencapsulate routine 'efaults))))
+
+(defun %call-with-eventfd-set (function)
+  "Call FUNCTION with an epoll set and an eventfd in it, written to once and
+   watched edge-triggered: one event is due, and no second."
+  (let ((epfd (web-skeleton::epoll-create))
+        (efd (web-skeleton::%eventfd 0 web-skeleton::+efd-nonblock+))
+        (one (make-array 8 :element-type '(unsigned-byte 8)
+                           :initial-contents '(1 0 0 0 0 0 0 0))))
+    (unwind-protect
+         (progn
+           (web-skeleton::epoll-add epfd efd
+                                    (logior web-skeleton::+epollin+
+                                            web-skeleton::+epollet+))
+           (web-skeleton::nb-write efd one 0 8)
+           (funcall function epfd efd))
+      (web-skeleton::%close efd)
+      (web-skeleton::%close epfd))))
+
+(defun test-system-calls-are-made-again-after-efault ()
+  "Each system call that writes into a Lisp vector is made again when it
+   fails with EFAULT, as it does where SBCL has write-protected the vector's
+   page after a collection, and then answers as if it had not failed. One
+   not made again takes its caller down with it: the worker, for epoll_wait.
+
+   Every SBCL can be shown the retry, by a call that fails for an address
+   that is no address. What lifts the protection is checked by
+   TEST-VECTORS-THE-KERNEL-WRITES-OUTLIVE-COLLECTIONS."
+  (format t "~%System calls are made again after EFAULT~%")
+  (%call-with-eventfd-set
+   (lambda (epfd efd)
+     (let ((buf (web-skeleton::make-epoll-event-buf 4)))
+       (check "efault: epoll_wait still delivers an edge-triggered event"
+              (%with-efaults 'web-skeleton::%epoll-wait 2
+                             (lambda ()
+                               (list (web-skeleton::epoll-wait epfd buf 4 1000)
+                                     (= efd (web-skeleton::epoll-event-fd buf 0)))))
+              '((1 t) 3)))))
+  (multiple-value-bind (near far) (%loopback-pair)
+    (unwind-protect
+         (let ((near-fd (web-skeleton::socket-fd near))
+               (far-fd (web-skeleton::socket-fd far))
+               (buf (make-array 16 :element-type '(unsigned-byte 8)
+                                   :initial-element 0))
+               (hello (sb-ext:string-to-octets "hello" :external-format :ascii)))
+           (flet ((received (n) (list n (map 'string #'code-char
+                                             (subseq buf 0 (if (integerp n) n 0))))))
+             (web-skeleton::nb-write far-fd hello 0 5)
+             (check "efault: poll says the socket is readable"
+                    (%with-efaults 'web-skeleton::%poll 2
+                                   (lambda ()
+                                     (web-skeleton::poll-readable near-fd 1000)))
+                    '(t 3))
+             (check "efault: read gives every byte"
+                    (%with-efaults 'web-skeleton::%read 2
+                                   (lambda ()
+                                     (received (web-skeleton::nb-read near-fd buf 0 16))))
+                    '((5 "hello") 3))
+             (web-skeleton::nb-write far-fd hello 0 5)
+             (check "efault: a blocking fetch's read gives every byte"
+                    (%with-efaults 'web-skeleton::%read 2
+                                   (lambda ()
+                                     (received (funcall (web-skeleton::plain-byte-reader
+                                                         near-fd)
+                                                        buf 16))))
+                    '((5 "hello") 3))
+             ;; SO_TYPE is 3, and SOCK_STREAM 1.
+             (check "efault: getsockopt reads the option"
+                    (%with-efaults 'web-skeleton::%getsockopt 2
+                                   (lambda ()
+                                     (web-skeleton::get-socket-option-int
+                                      near-fd web-skeleton::+sol-socket+ 3)))
+                    '(1 3))
+             (web-skeleton::nb-write far-fd hello 0 5)
+             (check "efault: a call that goes on failing is given up and says why"
+                    (%with-efaults 'web-skeleton::%read 1000
+                                   (lambda ()
+                                     (handler-case
+                                         (web-skeleton::nb-read near-fd buf 0 16)
+                                       (web-skeleton::fd-io-error (e)
+                                         (web-skeleton::fd-io-error-errno e)))))
+                    (list 14 web-skeleton::+efault-tries+))
+             (check "efault: any other failure is not retried"
+                    (%with-efaults 'web-skeleton::%read 0
+                                   (lambda ()
+                                     (handler-case
+                                         (web-skeleton::nb-read -1 buf 0 16)
+                                       (web-skeleton::fd-io-error (e)
+                                         (web-skeleton::fd-io-error-errno e)))))
+                    '(9 1))))
+      (ignore-errors (sb-bsd-sockets:socket-close near))
+      (ignore-errors (sb-bsd-sockets:socket-close far))))
+  (flet ((limits () (multiple-value-list (web-skeleton::descriptor-limits))))
+    (check "efault: getrlimit reads the limits"
+           (%with-efaults 'web-skeleton::%getrlimit 2 #'limits)
+           (list (limits) 3)))
+  (check "efault: sched_getaffinity counts the CPUs"
+         (%with-efaults 'web-skeleton::%sched-getaffinity 2
+                        #'web-skeleton::affinity-cpu-count)
+         (list (web-skeleton::affinity-cpu-count) 3)))
+
+(defun test-vectors-the-kernel-writes-outlive-collections ()
+  "epoll_wait and read(2) still write into a vector that was pinned through
+   one collection after another, as a waiting worker's is.
+
+   An SBCL that write-protects the heap's pages, ARM64's before 2.3.11, has
+   the vectors' pages protected by then, and the calls answer only because
+   the protection is lifted on every page of them. Elsewhere nothing is
+   protected, and this passes whatever the calls do about it. Pinned
+   throughout, because a vector that a collection is free to move goes to a
+   page that is never protected."
+  (format t "~%Vectors the kernel writes outlive collections~%")
+  (let ((events (web-skeleton::make-epoll-event-buf 64))
+        ;; Several of the collector's pages, and short of a large object,
+        ;; which has pages of its own.
+        (bytes (make-array 100000 :element-type '(unsigned-byte 8)
+                                  :initial-element 7))
+        (delivered nil)
+        (straddled nil)
+        (counts nil))
+    (with-open-file (zero "/dev/zero" :element-type '(unsigned-byte 8))
+      (sb-sys:with-pinned-objects (events bytes)
+        (dotimes (i 6)
+          (sb-ext:gc)
+          (sb-ext:gc)
+          ;; Before the whole vector is read, which leaves every page of it
+          ;; writable: 100 bytes either side of where two of the
+          ;; collector's 32 KB pages meet.
+          (push (ignore-errors
+                 (web-skeleton::nb-read
+                  (sb-sys:fd-stream-fd zero) bytes
+                  (+ 32768 -100 (mod (- (sb-sys:sap-int
+                                         (sb-sys:vector-sap bytes)))
+                                     32768))
+                  200))
+                straddled)
+          (push (ignore-errors
+                 (%call-with-eventfd-set
+                  (lambda (epfd efd)
+                    (declare (ignore efd))
+                    (web-skeleton::epoll-wait epfd events 64 1000))))
+                delivered)
+          (push (ignore-errors
+                 (web-skeleton::nb-read (sb-sys:fd-stream-fd zero) bytes
+                                        0 (length bytes)))
+                counts))))
+    (check "collections: each event is delivered"
+           delivered (make-list 6 :initial-element 1))
+    (check "collections: each read across two pages is whole"
+           straddled (make-list 6 :initial-element 200))
+    (check "collections: each read fills the vector"
+           counts (make-list 6 :initial-element (length bytes)))
+    (check "collections: with what was read"
+           (count 0 bytes) (length bytes))))
+
+(defun test-a-failed-wait-for-a-stop-falls-back-to-sleeping ()
+  "AWAIT-STOP answers the waiter it was given until an epoll_wait on it
+   fails. Then it answers NIL, with a WARN and no condition: the wait is
+   START-SERVER's own, and one raised there ends the whole server. An error
+   raised during the wait by something else, a timer of the application's
+   say, goes through.
+
+   The failure is stood in for by /dev/null's descriptor, which is no epoll
+   set."
+  (format t "~%A failed wait for a stop falls back to sleeping~%")
+  (let ((*worker-wake-interval* 0.01)
+        (buf (web-skeleton::make-epoll-event-buf 1))
+        (log (make-string-output-stream)))
+    (flet ((await (waiter)
+             (let ((web-skeleton:*log-stream* log))
+               (handler-case (web-skeleton::await-stop waiter buf)
+                 (error () :raised)))))
+      (%call-with-eventfd-set
+       (lambda (epfd efd)
+         (declare (ignore efd))
+         (check "await-stop: a waiter that works is answered back"
+                (= epfd (await epfd)) t)))
+      (check "await-stop: none stays none" (await nil) nil)
+      (check "await-stop: an error from elsewhere is not taken for a failure"
+             (%call-with-eventfd-set
+              (lambda (epfd efd)
+                (declare (ignore efd))
+                (let ((timer (sb-ext:make-timer
+                              (lambda () (error "raised by a timer"))
+                              :thread sb-thread:*current-thread*)))
+                  (sb-ext:schedule-timer timer 0.05)
+                  (unwind-protect
+                       ;; In a loop, as START-SERVER's: the event due ends
+                       ;; one wait, and a signal, a collection's say, can
+                       ;; end another.
+                       (handler-case
+                           (loop while (web-skeleton::await-stop epfd buf)
+                                 finally (return :dropped))
+                         (simple-error () :raised))
+                    (sb-ext:unschedule-timer timer)))))
+             :raised)
+      (check "await-stop: none of these is logged"
+             (get-output-stream-string log) "")
+      (with-open-file (null "/dev/null")
+        (check "await-stop: one that fails is dropped"
+               (await (sb-sys:fd-stream-fd null)) nil))
+      (check "await-stop: and that is logged, with why"
+             (let ((line (get-output-stream-string log)))
+               (list (not (null (search "[WARN] start-server's wait cannot be woken"
+                                        line)))
+                     (not (null (search "EINVAL" line)))))
+             '(t t)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Peer address formatter — both families
@@ -10211,6 +10440,9 @@
     (test-a-detached-fetch-disposes-of-its-own-target-alone)
     (test-documented-settings-are-exported)
     (test-errno-names)
+    (test-system-calls-are-made-again-after-efault)
+    (test-vectors-the-kernel-writes-outlive-collections)
+    (test-a-failed-wait-for-a-stop-falls-back-to-sleeping)
     (test-descriptor-limit)
     (test-a-log-line-escapes-control-characters)
     (test-static-load-measures-first-and-keeps-nothing-it-refuses)
