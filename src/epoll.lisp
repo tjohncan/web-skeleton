@@ -61,6 +61,7 @@
 (defconstant +eagain+      11)
 (defconstant +ewouldblock+ 11)    ; same as EAGAIN on Linux
 (defconstant +eintr+        4)
+(defconstant +efault+      14)    ; an address the call cannot write or read
 (defconstant +einprogress+ 115)   ; non-blocking connect in progress
 
 ;;; ---------------------------------------------------------------------------
@@ -85,6 +86,7 @@
     (11  "EAGAIN")
     (12  "ENOMEM")
     (13  "EACCES")
+    (14  "EFAULT")
     (17  "EEXIST")
     (22  "EINVAL")
     ;; asm-generic/errno-base.h: ENFILE is 23 ("file table overflow",
@@ -120,6 +122,61 @@
 (defun get-errno ()
   "Return the current errno value."
   (sb-alien:deref (errno-location)))
+
+;;; ---------------------------------------------------------------------------
+;;; Lisp vectors the kernel writes
+;;;
+;;; An SBCL without soft card marks (ARM64's before 2.3.11) finds out what
+;;; was written since a collection by write-protecting pages of the heap. A
+;;; store from Lisp or from a C library faults, and SBCL's handler lifts the
+;;; protection and lets the store go on. The kernel, writing there for a
+;;; system call, does not fault that way: the call fails with EFAULT. So
+;;; every call that has the kernel write into a Lisp vector is made through
+;;; RETRYING-EFAULT.
+;;; ---------------------------------------------------------------------------
+
+(defconstant +efault-tries+ 10
+  "How many times RETRYING-EFAULT makes a call. A retry meets a protected
+   page again only if a collection ran since the protection was lifted.")
+
+(defun lift-write-protection (sap nbytes)
+  "Store a byte back where it is on each page of the NBYTES at SAP, the
+   memory of a pinned Lisp vector, so that SBCL makes each one writable.
+   Steps by 4096, the smallest page there is."
+  (flet ((store-back (i)
+           (setf (sb-sys:sap-ref-8 sap i) (sb-sys:sap-ref-8 sap i))))
+    (when (plusp nbytes)
+      (loop for i from 0 below nbytes by 4096 do (store-back i))
+      (store-back (1- nbytes)))))
+
+(defmacro retrying-efault (regions call)
+  "The result of CALL, a system call that writes into REGIONS, each a
+   (SAP NBYTES) in a Lisp vector the caller has pinned. When it fails with
+   EFAULT the regions are made writable and it is made again, up to
+   +EFAULT-TRIES+ times in all. Any other failure is returned as it came,
+   errno with it.
+
+   Nothing is lost to the failed call: epoll_wait keeps an event it could
+   not deliver, edge-triggered or not, and read(2) leaves what it could not
+   copy to be read again."
+  (let ((n (gensym "N"))
+        (try (gensym "TRY"))
+        (saps (loop for nil in regions collect (gensym "SAP")))
+        (sizes (loop for nil in regions collect (gensym "NBYTES"))))
+    `(let (,@(mapcar (lambda (var region) (list var (first region)))
+                     saps regions)
+           ,@(mapcar (lambda (var region) (list var (second region)))
+                     sizes regions))
+       (loop for ,try of-type fixnum from 1
+             for ,n = ,call
+             while (and (minusp ,n)
+                        (< ,try +efault-tries+)
+                        (= (get-errno) +efault+))
+             do (progn
+                  ,@(mapcar (lambda (sap size)
+                              `(lift-write-protection ,sap ,size))
+                            saps sizes))
+             finally (return ,n)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; epoll syscalls
@@ -173,6 +230,16 @@
 (defconstant +shut-wr+ 1
   "shutdown(2)'s HOW for the write side alone: the peer reads a FIN after
    whatever was already written, and the read side stays open.")
+
+(sb-alien:define-alien-routine ("eventfd" %eventfd) sb-alien:int
+  (initval sb-alien:unsigned-int)
+  (flags sb-alien:int))
+
+(defconstant +efd-cloexec+ #x80000
+  "eventfd(2)'s EFD_CLOEXEC, which has O_CLOEXEC's value.")
+
+(defconstant +efd-nonblock+ #o4000
+  "eventfd(2)'s EFD_NONBLOCK, which has O_NONBLOCK's value.")
 
 (sb-alien:define-alien-routine ("poll" %poll) sb-alien:int
   (fds (sb-alien:* t))
@@ -285,14 +352,31 @@
     (when (< result 0)
       (error "epoll_ctl DEL failed: ~a" (errno-string (get-errno))))))
 
+(define-condition epoll-wait-error (error)
+  ((fd    :initarg :fd    :reader epoll-wait-error-fd)
+   (errno :initarg :errno :reader epoll-wait-error-errno))
+  ;; Named, because EBADF is a claim about this descriptor and nothing
+  ;; else, and the bare message cannot distinguish a closed descriptor from
+  ;; a wrong one arriving.
+  (:report (lambda (c stream)
+             (format stream "epoll_wait failed on epoll fd ~d: ~a"
+                     (epoll-wait-error-fd c)
+                     (errno-string (epoll-wait-error-errno c)))))
+  (:documentation
+   "An epoll_wait(2) on FD failed, with any errno but EINTR. A type of its
+   own so that AWAIT-STOP can tell it from a condition another thread or a
+   timer raised while the wait was on."))
+
 (defun epoll-wait (epoll-fd event-buf max-events timeout-ms)
   "Wait for events on EPOLL-FD into pre-allocated EVENT-BUF.
    EVENT-BUF must be at least (* MAX-EVENTS +EPOLL-EVENT-SIZE+) bytes.
    Returns the number of events ready (0 on timeout or interrupt).
    Caller reads events via EPOLL-EVENT-FD and EPOLL-EVENT-FLAGS."
   (sb-sys:with-pinned-objects (event-buf)
-    (let ((n (%epoll-wait epoll-fd (sb-sys:vector-sap event-buf)
-                          max-events timeout-ms)))
+    (let ((n (retrying-efault (((sb-sys:vector-sap event-buf)
+                                (* max-events +epoll-event-size+)))
+               (%epoll-wait epoll-fd (sb-sys:vector-sap event-buf)
+                            max-events timeout-ms))))
       (cond
         ((> n 0) n)
         ((zerop n) 0)
@@ -300,11 +384,7 @@
          (let ((err (get-errno)))
            (if (= err +eintr+)
                0
-               ;; Named, because EBADF is a claim about this argument and
-               ;; nothing else, and the bare message cannot distinguish a
-               ;; closed descriptor from a wrong one arriving.
-               (error "epoll_wait failed on epoll fd ~d: ~a"
-                      epoll-fd (errno-string err)))))))))
+               (error 'epoll-wait-error :fd epoll-fd :errno err))))))))
 
 (declaim (inline epoll-event-fd epoll-event-flags))
 
@@ -375,7 +455,9 @@
   "The process's RLIMIT_NOFILE, as (values SOFT HARD)."
   (let ((buf (make-array 2 :element-type '(unsigned-byte 64) :initial-element 0)))
     (sb-sys:with-pinned-objects (buf)
-      (when (< (%getrlimit +rlimit-nofile+ (sb-sys:vector-sap buf)) 0)
+      (when (< (retrying-efault (((sb-sys:vector-sap buf) 16))
+                 (%getrlimit +rlimit-nofile+ (sb-sys:vector-sap buf)))
+               0)
         (error "getrlimit failed: ~a" (errno-string (get-errno)))))
     (values (aref buf 0) (aref buf 1))))
 
@@ -433,9 +515,11 @@
         (len-buf (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
     (pack-le-u32 len-buf 0 4)
     (sb-sys:with-pinned-objects (val-buf len-buf)
-      (let ((result (%getsockopt fd level optname
-                                  (sb-sys:vector-sap val-buf)
-                                  (sb-sys:vector-sap len-buf))))
+      (let ((result (retrying-efault (((sb-sys:vector-sap val-buf) 4)
+                                      ((sb-sys:vector-sap len-buf) 4))
+                      (%getsockopt fd level optname
+                                   (sb-sys:vector-sap val-buf)
+                                   (sb-sys:vector-sap len-buf)))))
         (when (< result 0)
           (error "getsockopt failed: ~a" (errno-string (get-errno))))))
     (unpack-le-u32 val-buf 0)))
@@ -492,7 +576,8 @@
     (setf (aref buf 4) (logand events #xFF)
           (aref buf 5) (logand (ash events -8) #xFF))
     (sb-sys:with-pinned-objects (buf)
-      (let ((n (%poll (sb-sys:vector-sap buf) 1 timeout-ms)))
+      (let ((n (retrying-efault (((sb-sys:vector-sap buf) 8))
+                 (%poll (sb-sys:vector-sap buf) 1 timeout-ms))))
         (cond
           ((> n 0) t)
           ((zerop n) nil)                         ; timeout
@@ -611,9 +696,9 @@
    Returns bytes read, :AGAIN if EAGAIN/EWOULDBLOCK, or :EOF on close.
    Any other failure signals FD-IO-ERROR, naming FD."
   (sb-sys:with-pinned-objects (buffer)
-    (let ((n (%read fd
-                    (sb-sys:sap+ (sb-sys:vector-sap buffer) start)
-                    max-bytes)))
+    (let* ((sap (sb-sys:sap+ (sb-sys:vector-sap buffer) start))
+           (n (retrying-efault ((sap max-bytes))
+                (%read fd sap max-bytes))))
       (cond
         ((> n 0) n)
         ((zerop n) :eof)

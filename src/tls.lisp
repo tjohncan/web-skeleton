@@ -298,7 +298,9 @@
 ;;; ---------------------------------------------------------------------------
 
 (defvar *ssl-ctx* nil
-  "Shared SSL_CTX for outbound TLS connections. Created on first use.")
+  "Shared SSL_CTX for outbound TLS connections. Created on first use. A
+   process started from a saved image starts without it: see
+   FORGET-SSL-CTX.")
 
 (defvar *ssl-ctx-lock* (sb-thread:make-mutex :name "ssl-ctx-init"))
 
@@ -371,6 +373,36 @@
           (unless ready
             (%ssl-ctx-free ctx)))))
     *ssl-ctx*))
+
+(defun forget-ssl-ctx ()
+  "Leave this process with no shared SSL_CTX, so that its first TLS
+   connection makes it one of its own. On SB-EXT:*INIT-HOOKS*, which a
+   process started from a saved image runs as it starts: the context it
+   was saved with is an address in the process that saved it, and SSL_new
+   on it here would read memory that is not there, failing every TLS
+   connection with a memory fault. Let go of, not freed, since here there
+   is nothing at that address to free.
+
+   Not on SB-EXT:*SAVE-HOOKS*: SBCL runs those before it refuses a save
+   with other threads running, and a process going on would leak the
+   context it let go of."
+  (setf *ssl-ctx* nil))
+
+(pushnew 'forget-ssl-ctx sb-ext:*init-hooks*)
+
+(defun forget-ssl-ctx-first ()
+  "Put FORGET-SSL-CTX at the head of SB-EXT:*INIT-HOOKS*, so that a
+   process started from the saved image runs it before any hook an
+   application added after loading the framework. SBCL runs the hooks in
+   their order on the list, and a hook pushed later is nearer its head:
+   one that makes an HTTPS fetch, with HTTP-FETCH-STREAM say, would
+   otherwise meet the context the image was saved with. On
+   SB-EXT:*SAVE-HOOKS*. It only reorders the list, so a save SBCL refuses
+   changes nothing that matters."
+  (setf sb-ext:*init-hooks*
+        (cons 'forget-ssl-ctx (remove 'forget-ssl-ctx sb-ext:*init-hooks*))))
+
+(pushnew 'forget-ssl-ctx-first sb-ext:*save-hooks*)
 
 ;;; ---------------------------------------------------------------------------
 ;;; TLS connection lifecycle
